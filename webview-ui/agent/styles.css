@@ -611,5 +611,73 @@ a:hover { text-decoration: underline; }
   gap: 6px;
 }
 
+/* 4.4 Multi-model action routing (Multi-agent matrix) */
+.badge.routed {
+  background: color-mix(in srgb, var(--accent, #22c55e) 18%, transparent);
+  color: var(--accent, #22c55e);
+  border: 1px solid color-mix(in srgb, var(--accent, #22c55e) 35%, transparent);
+  text-transform: lowercase;
+}
+.route-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  margin-bottom: 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface, var(--bg));
+}
+.route-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.route-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.route-matrix {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.route-matrix.disabled {
+  opacity: 0.62;
+}
+.route-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+}
+.route-role {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.route-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1fr);
+  gap: 6px;
+}
+.route-controls select {
+  width: 100%;
+  min-width: 0;
+  font-size: 0.85em;
+}
+@media (max-width: 380px) {
+  .route-controls {
+    grid-template-columns: 1fr;
+  }
+}
+
+
 
 

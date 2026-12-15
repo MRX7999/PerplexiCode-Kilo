@@ -472,6 +472,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     await focusSidebar();
     controller.showView('settings');
   });
+  register('perplexicodeKilo.configureModelRouting', async () => {
+    await focusSidebar();
+    controller.showView('settings', 'models');
+  });
   register('perplexicodeKilo.library', async () => {
     await focusSidebar();
     controller.refreshLibrary();

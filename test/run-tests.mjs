@@ -106,6 +106,13 @@ const suites = [
     prebuild: true,
     options: { external: ['vscode', 'puppeteer-core', 'sql.js'] },
   },
+  {
+    // 4.4 Multi-Model Action Routing (Multi-Agent Model Matrix): presets, rule parsing, precedence, settings layering, live AgentTask mode handoff, CLI flags.
+    entry: 'release-4.4.test.ts',
+    outfile: 'release-4.4.test.cjs',
+    prebuild: true,
+    options: { external: ['vscode', 'puppeteer-core', 'sql.js'] },
+  },
 ];
 
 const only = process.argv[2];

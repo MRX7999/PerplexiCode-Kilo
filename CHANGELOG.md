@@ -2,6 +2,17 @@
 
 All notable changes to PerplexiCode Kilo. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [4.4.0] - 2026-12-15
+
+### Added
+- **Multi-Model Action Routing (Multi-Agent Model Matrix).** Assign a dedicated model, thinking toggle, and Perplexity compute mode to each action role — `architect` (planning), `code` (implementation), `debug` (root-cause analysis), `review` (code & cross-model review), `ask` (Q&A), `orchestrator` (delegation), `subtask` (subagents), `quickEdit` (inline `Ctrl+Shift+K`), and `compact` (context compaction).
+- **One-click multi-agent presets.** Ready-made setups in Settings → Models and the CLI: **Balanced (Pro)** (`gpt6_2_sol` reasoning architect/debug + `claude55sonnet` coder + `geminineon` fast Q&A/compact), **Flagship (Max)** (`claude55opus` architect/review + `gpt6_2_astra` debug + `claude55sonnet` coder + `gemini4carbon` research), and **Fast & Lean (Pro)**.
+- **IDE UI & live handoff visibility.** New **Multi-model action routing** matrix in Settings → Models (`PerplexiCode: Configure Multi-Model Action Routing` command and link in the model menu), active routed pill on the composer model button, role badge on `api_req` rows, and automatic switch notices when the agent hands off between modes or subagents.
+- **CLI & settings parity.** Configure `modelRouting` in `.perplexicode/settings.json` or `~/.perplexicode/settings.json`, override per run with `--model-routing-preset <balanced|flagship|speed>`, `--model-route <role=model[:thinking][@compute]>`, or `--no-model-routing`, manage live inside the REPL with `/route`, and inspect with `pcode doctor`.
+
+### Fixed
+- **IDE `.md` subagent `model:` overrides.** Custom subagents with a `model:` field in frontmatter now apply their model override in the VS Code extension just like in the CLI, taking highest priority above general routing rules.
+
 ## [4.3.0] - 2026-12-15
 
 ### Added

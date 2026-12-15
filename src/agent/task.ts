@@ -48,6 +48,8 @@ import {
 import { analyzeShellCommand, commandTouchesProtectedConfig, isProtectedAgentConfigPath } from './shellParser';
 import { buildRepoMap } from './repoMap';
 import { formatProjectFilesNote } from './projectSync';
+import { resolveActionModelSelection, ResolvedActionModel } from '../core/modelRouting';
+import type { ComputeMode } from '../api/types';
 import { buildRouteSummary, CompletionRequest, CompletionResult, ThreadState } from './transport';
 import { getComputeModeOption } from '../api/modelCatalog';
 import { computeBackoffWithJitterMs } from '../api/rotationEngine';
@@ -138,10 +140,12 @@ export interface TaskOptions {
   provider: CompletionProvider;
   getSettings: () => AgentSettings;
   getSelection: () => ModelSelection;
-  getModelLabel: (modelId: string, thinking: boolean) => string;
+  getModelLabel: (modelId: string, thinking: boolean, computeMode?: ComputeMode) => string;
   callbacks: TaskCallbacks;
   mode: string;
   parentId?: string;
+  /** 4.4: Optional explicit model from a custom `.md` subagent frontmatter (highest routing priority). */
+  subagentModelId?: string;
   restore?: PersistedTask;
   /** 3.0 policy engine: permission rules, modes, hooks, verify-before-done. */
   gate?: ToolGate;
@@ -223,6 +227,7 @@ export class AgentTask {
   worktreeBaseCommit?: string;
 
   private abortController = new AbortController();
+  private lastRoutedModelKey?: string;
   private pendingAsk?: { id: string; kind: AskKind; resolve: (response: AskResponse) => void };
   private consecutiveMistakes = 0;
   private didAutoMistakeRecovery = false;
@@ -951,9 +956,31 @@ export class AgentTask {
     return true;
   }
 
+  private resolveTurnModel(settings: AgentSettings): ResolvedActionModel {
+    return resolveActionModelSelection({
+      baseSelection: this.options.getSelection(),
+      routing: settings.modelRouting,
+      mode: this.mode,
+      isSubtask: Boolean(this.parentId),
+      subagentModelId: this.options.subagentModelId,
+    });
+  }
+
   private async request(settings: AgentSettings): Promise<CompletionResult | undefined> {
     while (!this.abortController.signal.aborted) {
-      const selection = this.options.getSelection();
+      const resolvedModel = this.resolveTurnModel(settings);
+      const selection = resolvedModel.selection;
+      const routedRole = resolvedModel.routed
+        ? (resolvedModel.source === 'subagent' ? 'subagent' : resolvedModel.role)
+        : undefined;
+      const routeKey = `${selection.baseModelId}:${selection.thinking}:${selection.computeMode || 'search'}`;
+      if (resolvedModel.routed && this.lastRoutedModelKey && this.lastRoutedModelKey !== routeKey) {
+        this.say({
+          type: 'info',
+          text: `Model routing [${routedRole || this.mode}]: switched to ${this.options.getModelLabel(selection.baseModelId, selection.thinking, selection.computeMode)}.`,
+        });
+      }
+      this.lastRoutedModelKey = routeKey;
       const mode = this.modeConfig;
       const webSearch = selection.webSearch !== undefined
         ? selection.webSearch
@@ -1029,9 +1056,9 @@ export class AgentTask {
       this.stepBoundaryUiLen = this.uiMessages.length;
       const reqMessage = this.say({
         type: 'api_req',
-        text: this.options.getModelLabel(selection.baseModelId, selection.thinking),
+        text: this.options.getModelLabel(selection.baseModelId, selection.thinking, selection.computeMode),
         partial: true,
-        meta: {},
+        meta: routedRole ? { routedRole } : {},
       });
       let streamMessage: UiMessage | undefined;
       let reasoningMessage: UiMessage | undefined;
@@ -1094,7 +1121,7 @@ export class AgentTask {
           this.clearBanner();
         }
         const requestedComputeLabel = getComputeModeOption(selection.computeMode).label;
-        const requestedModelLabel = this.options.getModelLabel(selection.baseModelId, selection.thinking);
+        const requestedModelLabel = this.options.getModelLabel(selection.baseModelId, selection.thinking, selection.computeMode);
         const routeSummary = result.route || buildRouteSummary({
           requestedModeLabel: requestedComputeLabel,
           requestedModelLabel,
@@ -1649,7 +1676,10 @@ export class AgentTask {
           && !this.abortController.signal.aborted
         ) {
           this.crossReviewedGeneration = this.editGeneration;
-          const selection = this.options.getSelection();
+          const selection = this.resolveTurnModel(settings).selection;
+          const preferredReviewer =
+            settings.crossModelReviewModel
+            || (settings.modelRouting?.enabled ? settings.modelRouting.roles?.review?.modelId : undefined);
           this.setBanner(
             'verifying',
             'verifying result',
@@ -1665,7 +1695,7 @@ export class AgentTask {
             const review = await runCrossModelReview({
               provider: this.options.provider,
               authorModelId: selection.baseModelId,
-              preferredReviewerModelId: settings.crossModelReviewModel,
+              preferredReviewerModelId: preferredReviewer,
               diff,
               verifySummary,
               completionSummary: resultText,
@@ -2975,7 +3005,7 @@ export class AgentTask {
 
   private async environmentDetails(includeFiles: boolean): Promise<string> {
     const host = this.options.host;
-    const selection = this.options.getSelection();
+    const selection = this.resolveTurnModel(this.options.getSettings()).selection;
     let fileList: string | undefined;
     if (includeFiles && !isBroadScanRoot(host.cwd)) {
       fileList = await listFilesTool(host, host.cwd, true, 200).catch(() => undefined);
@@ -2983,7 +3013,7 @@ export class AgentTask {
     return formatEnvironmentDetails({
       cwd: host.cwd,
       mode: this.modeConfig,
-      modelLabel: this.options.getModelLabel(selection.baseModelId, selection.thinking),
+      modelLabel: this.options.getModelLabel(selection.baseModelId, selection.thinking, selection.computeMode),
       visibleFiles: host.visibleFiles?.() || [],
       openTabs: host.openTabs?.() || [],
       todos: this.todos.length > 0 ? formatTodos(this.todos) : undefined,

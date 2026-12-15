@@ -37,6 +37,17 @@ import { CoreBridge } from './coreBridge';
 import { compactMessages } from '../core/compaction';
 import { buildDiagnosticBundle, serializeDiagnosticBundle } from '../core/diagnostics';
 import { loadSettings } from '../core/settings';
+import {
+  applyModelRoutingPreset,
+  isRuleEmpty,
+  MODEL_ACTION_ROLES,
+  MODEL_ROUTING_PRESETS,
+  ModelActionRole,
+  normalizeModelRouteRule,
+  normalizeModelRouting,
+  normalizeRoleKey,
+  resolveActionModelSelection,
+} from '../core/modelRouting';
 import { describeResolvedSkill, installedSkillOrigins, installResolvedSkill, ResolvedSkill, resolveSkillSource, scanResolvedSkill, searchSkills } from '../core/skillSources';
 import {
   applyWorktreeChanges,
@@ -318,7 +329,12 @@ export class AgentController implements vscode.Disposable {
       { preview: true, preserveFocus: true, viewColumn: vscode.ViewColumn.Beside }
     );
 
-    const selection = this.getSelection();
+    const resolvedQuickEdit = resolveActionModelSelection({
+      baseSelection: this.getSelection(),
+      routing: this.getSettings().modelRouting,
+      role: 'quickEdit',
+    });
+    const selection = resolvedQuickEdit.selection;
     let finalReplacement: string | undefined;
     let diffStatsLabel = '';
 
@@ -326,7 +342,7 @@ export class AgentController implements vscode.Disposable {
       await vscode.window.withProgress(
         {
           location: vscode.ProgressLocation.Notification,
-          title: `PerplexiCode: Editing ${relPath}…`,
+          title: `PerplexiCode: Editing ${relPath} (${getModelLabel(selection.baseModelId, selection.thinking)})…`,
           cancellable: true,
         },
         async (progress, token) => {
@@ -335,6 +351,8 @@ export class AgentController implements vscode.Disposable {
           const snapshot = await runInlineQuickEdit({
             provider: this.transport,
             baseModelId: selection.baseModelId,
+            thinking: selection.thinking,
+            computeMode: selection.computeMode,
             filePath: relPath,
             languageId: doc.languageId,
             fullDocumentText: fullText,
@@ -857,6 +875,10 @@ export class AgentController implements vscode.Disposable {
       projectMode: config.get<boolean>('projectMode', false),
       projectAutoUpload: config.get<boolean>('projectAutoUpload', true),
       projectMaxFiles: clamp(config.get<number>('projectMaxFiles', 15), 1, 30),
+      modelRouting: normalizeModelRouting({
+        enabled: config.get<boolean>('modelRouting.enabled', false),
+        roles: config.get<Record<string, unknown>>('modelRouting.roles', {}),
+      }),
     };
   }
 
@@ -1061,8 +1083,8 @@ export class AgentController implements vscode.Disposable {
   }
 
   /** Switches the visible view in every attached webview. */
-  showView(view: 'chat' | 'history' | 'settings' | 'library'): void {
-    this.post({ type: 'view', view });
+  showView(view: 'chat' | 'history' | 'settings' | 'library', settingsTab?: string): void {
+    this.post({ type: 'view', view, settingsTab });
   }
 
   private async saveSelection(): Promise<void> {
@@ -1089,7 +1111,12 @@ export class AgentController implements vscode.Disposable {
     if (task.isBusy && task.status.askKind !== 'completion_result') {
       throw new Error('The task is running; compact it when it is idle.');
     }
-    const compacted = await compactMessages({ provider: this.transport, selection: this.getSelection(), messages: task.apiMessages, focus });
+    const compactSelection = resolveActionModelSelection({
+      baseSelection: this.getSelection(),
+      routing: this.getSettings().modelRouting,
+      role: 'compact',
+    }).selection;
+    const compacted = await compactMessages({ provider: this.transport, selection: compactSelection, messages: task.apiMessages, focus });
     task.replaceHistory(compacted.messages);
     this.core.onEvent(task, { type: 'compacted', before: compacted.before, after: compacted.after });
     task.say({ type: 'info', text: `Context compacted: ${compacted.before} → ${compacted.after} messages.` });
@@ -1161,14 +1188,15 @@ export class AgentController implements vscode.Disposable {
       provider: this.transport,
       getSettings: () => this.getSettings(),
       getSelection: () => this.getSelection(),
-      getModelLabel: (modelId, thinking) => {
-        const compute = this.getSelection().computeMode;
-        return compute ? `${getModelLabel(modelId, thinking)} · ${getComputeModeOption(compute).label}` : getModelLabel(modelId, thinking);
+      getModelLabel: (modelId, thinking, computeMode) => {
+        const compute = computeMode !== undefined ? computeMode : this.getSelection().computeMode;
+        return compute && compute !== 'search' ? `${getModelLabel(modelId, thinking)} · ${getComputeModeOption(compute).label}` : getModelLabel(modelId, thinking);
       },
       mcp: this.mcpFor(effectiveCwd),
       prepareProjectContext: (priorityPaths) => this.prepareProjectForWorkspace(effectiveCwd, priorityPaths),
       mode: agent ? agent.mode : options.mode,
       parentId: options.parentId,
+      subagentModelId: agent?.model,
       restore: options.restore,
       worktreeIsolation,
       callbacks: {
@@ -1665,6 +1693,43 @@ export class AgentController implements vscode.Disposable {
       case 'setComputeMode':
         await this.setComputeMode(String(message.mode || 'search'));
         break;
+      case 'applyModelRoutingPreset': {
+        const presetId = String(message.presetId || '').trim();
+        const applied = applyModelRoutingPreset(presetId);
+        if (!applied) {
+          this.post({ type: 'toast', text: `Unknown model routing preset: ${presetId}` });
+          break;
+        }
+        await this.updateSetting('modelRouting.enabled', true);
+        await this.updateSetting('modelRouting.roles', applied.roles);
+        this.postState();
+        const presetMeta = MODEL_ROUTING_PRESETS.find((p) => p.id === presetId);
+        this.post({ type: 'toast', text: `Multi-model routing preset applied: ${presetMeta?.name || presetId}` });
+        break;
+      }
+      case 'setModelRouteRole': {
+        const role = normalizeRoleKey(String(message.role || ''));
+        if (!role) {
+          break;
+        }
+        const current = this.getSettings().modelRouting || { enabled: false, roles: {} };
+        const nextRoles: Partial<Record<ModelActionRole, ReturnType<typeof normalizeModelRouteRule>>> = { ...current.roles };
+        const normalizedRule = normalizeModelRouteRule(message.rule);
+        if (!normalizedRule || isRuleEmpty(normalizedRule)) {
+          delete nextRoles[role];
+        } else {
+          nextRoles[role] = normalizedRule;
+        }
+        await this.updateSetting('modelRouting.roles', nextRoles);
+        this.postState();
+        break;
+      }
+      case 'resetModelRouting': {
+        await this.updateSetting('modelRouting.roles', {});
+        this.postState();
+        this.post({ type: 'toast', text: 'Cleared all per-action model overrides.' });
+        break;
+      }
       case 'mcpConnect':
         await this.mcpConnect(typeof message.name === 'string' && message.name ? message.name : undefined);
         break;
@@ -2138,17 +2203,37 @@ export class AgentController implements vscode.Disposable {
         selectable: model.selectable !== false,
         provider: model.provider || null,
       })),
-      selection: {
-        modelId: this.selection.modelId,
-        thinking: this.getSelection().thinking,
-        webSearch: this.selection.webSearch,
-        modelLabel: getModelLabel(this.selection.modelId, this.getSelection().thinking),
-        modeWebSearchDefault: getModeBySlug(this.selection.mode).webSearchDefault,
-        computeMode: this.getComputeMode(),
-        computeRoute: (() => {
-          const route = resolveComputeRoute(this.selection.modelId, this.getSelection().thinking, this.getComputeMode());
-          return { modelId: route.modelId, requiredPlan: route.requiredPlan, quotaBucket: route.quotaBucket };
-        })(),
+      selection: (() => {
+        const currentSettings = this.getSettings();
+        const baseSelection = this.getSelection();
+        const resolved = resolveActionModelSelection({
+          baseSelection,
+          routing: currentSettings.modelRouting,
+          mode: this.selection.mode,
+        });
+        const activeCompute = resolved.selection.computeMode || 'search';
+        const route = resolveComputeRoute(resolved.selection.baseModelId, resolved.selection.thinking, activeCompute);
+        return {
+          modelId: this.selection.modelId,
+          thinking: baseSelection.thinking,
+          webSearch: this.selection.webSearch,
+          modelLabel: getModelLabel(this.selection.modelId, baseSelection.thinking),
+          modeWebSearchDefault: getModeBySlug(this.selection.mode).webSearchDefault,
+          computeMode: this.getComputeMode(),
+          computeRoute: { modelId: route.modelId, requiredPlan: route.requiredPlan, quotaBucket: route.quotaBucket },
+          activeRoute: {
+            routed: resolved.routed,
+            role: resolved.role || null,
+            modelId: resolved.selection.baseModelId,
+            thinking: resolved.selection.thinking,
+            computeMode: activeCompute,
+            label: getModelLabel(resolved.selection.baseModelId, resolved.selection.thinking),
+          },
+        };
+      })(),
+      modelRoutingMeta: {
+        roles: MODEL_ACTION_ROLES,
+        presets: MODEL_ROUTING_PRESETS,
       },
       computeModes: COMPUTE_MODES.map((mode) => ({
         id: mode.id,
