@@ -2,6 +2,20 @@
 
 All notable changes to PerplexiCode Kilo. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [4.3.0] - 2026-12-15
+
+### Added
+- **Experimental Perplexity Project (Space) mode.** Opt-in settings `perplexicodeKilo.agent.projectMode`, `projectAutoUpload`, and `projectMaxFiles`, plus Settings → Context controls (**Sync Now**, **Open Space**, **Reset**). On subscribed Pro/Max/Enterprise accounts, PerplexiCode automatically creates or reuses a workspace Space (`PerplexiCode: <workspace>`) and incrementally uploads workspace code files via Perplexity's presigned S3 upload flow (SHA-256 cached in `.perplexicode/project-sync.json`, automatically excluding secrets such as `.env`, `*.key`, `*.pem`, SSH keys, and binary files). Free accounts safely skip Space creation without errors.
+
+### Changed
+- **Auto Skill enabled by default.** `perplexicodeKilo.agent.autoSkills` now defaults to `true` and is exposed in Settings → Context. Read-only `find_skill` runs automatically without blocking, while `install_skill` still asks for confirmation outside Full Auto.
+
+### Fixed
+- **Single-thread continuity (`contextStrategy: 'auto'`).** Tasks now stay in one Perplexity thread via follow-up requests from turn 2 onward instead of splitting context across new chats, resetting follow-up cleanly on account failover and scoping Space UUIDs/attachments to the owning account.
+- **Windows paths, permissions, shell and replies.** Fixed `~/` and `~\` expansion, drive-letter casing mismatches (`c:\` vs `C:\`) across tools, permissions and VS Code document checks, CRLF parsing in ripgrep/`where rg`/`@\` mentions, Windows-safe atomic task persistence, and composer message queueing while the agent is busy (Enter with text queues a reply instead of aborting the task).
+- **Auto Skill online discovery.** Hardened ClawHub response parsing, added multi-word fallback queries and a public GitHub `SKILL.md` search fallback, normalized `foundSkillSources` matching, and fixed `searchOnlineSkills()` to read configured `skillRegistries`.
+- **Prompt & MCP budget protection.** Capped the MCP tools section (`10,000` chars default) and enforced a 55% system prompt ceiling so large MCP catalogs (such as HexStrike) cannot push out `<task>` or the latest user reply; guarded HTTP 5xx retries against cancelled requests.
+
 ## [4.2.0] - 2026-11-28
 
 ### Added

@@ -618,7 +618,7 @@ test('4.2: Full Auto is opt-in: CLI flag and an application-scoped setting, neve
   assert.equal(prop.default, false);
   assert.equal(prop.scope, 'application', 'a workspace cannot enable it');
   assert.ok(pkg.contributes.commands.some((entry: { command: string }) => entry.command === 'perplexicodeKilo.toggleFullAuto'));
-  assert.match(pkg.version, /^4\.2\.\d+$/);
+  assert.match(pkg.version, /^4\.[2-9]\d*\.\d+$/);
   const lock = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package-lock.json'), 'utf8'));
   assert.equal(lock.version, pkg.version);
   assert.equal(lock.packages[''].version, pkg.version);
