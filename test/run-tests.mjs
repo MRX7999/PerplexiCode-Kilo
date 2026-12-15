@@ -99,6 +99,13 @@ const suites = [
     prebuild: true,
     options: { external: ['vscode', 'puppeteer-core', 'sql.js'] },
   },
+  {
+    // 4.3 Bug fixes & Experimental Project Mode: single-thread context, MCP/system budget cap, Windows paths/queueing, Auto Skill fallbacks, Perplexity Project Space & file sync.
+    entry: 'release-4.3.test.ts',
+    outfile: 'release-4.3.test.cjs',
+    prebuild: true,
+    options: { external: ['vscode', 'puppeteer-core', 'sql.js'] },
+  },
 ];
 
 const only = process.argv[2];

@@ -1379,37 +1379,92 @@ export class McpRegistry {
 
   /**
    * Formats connected MCP servers, tools, and resources for the agent system prompt.
+   * Caps total length so large MCP catalogs (e.g. 100+ tools) never crowd out the user's task.
    */
-  formatSystemPromptSection(): string {
+  formatSystemPromptSection(maxChars = 10_000): string {
     const connected = this.getStates().filter((s) => s.status === 'connected' && (s.tools.length > 0 || s.resources.length > 0));
     if (connected.length === 0) {
       return '';
     }
+    const hardLimit = Math.max(1500, maxChars);
+    const detailBudget = Math.floor(hardLimit * 0.78);
     const lines: string[] = [
       '# Connected MCP Servers (Model Context Protocol)',
       'You can call MCP tools with `<use_mcp_tool>` (or directly via `<mcp__server__tool>`) and read MCP resources with `<access_mcp_resource>`.',
     ];
+    let usedChars = lines.join('\n').length;
+
     for (const state of connected) {
-      lines.push(`\n## MCP Server: ${state.config.name} (${state.config.type})`);
+      const serverHeader = `\n## MCP Server: ${state.config.name} (${state.config.type})`;
+      if (usedChars + serverHeader.length > hardLimit - 120) {
+        lines.push(`\n[Additional MCP server '${state.config.name}' (${state.tools.length} tools) omitted to preserve task context budget.]`);
+        break;
+      }
+      lines.push(serverHeader);
+      usedChars += serverHeader.length + 1;
+
       if (state.tools.length > 0) {
         lines.push('Tools:');
+        usedChars += 7;
+        const compactRemaining: string[] = [];
         for (const tool of state.tools) {
+          if (usedChars >= detailBudget) {
+            compactRemaining.push(tool.name);
+            continue;
+          }
           const schemaProps = tool.inputSchema && typeof tool.inputSchema.properties === 'object' && tool.inputSchema.properties
             ? Object.keys(tool.inputSchema.properties as Record<string, unknown>)
             : [];
           const required = Array.isArray(tool.inputSchema?.required)
             ? (tool.inputSchema!.required as string[])
             : [];
-          const paramsDesc = schemaProps.length > 0
-            ? ` (params: ${schemaProps.map((p) => required.includes(p) ? `${p}*` : p).join(', ')})`
+          const shownProps = schemaProps.slice(0, 8);
+          const extraProps = schemaProps.length > 8 ? `, +${schemaProps.length - 8} more` : '';
+          const paramsDesc = shownProps.length > 0
+            ? ` (params: ${shownProps.map((p) => required.includes(p) ? `${p}*` : p).join(', ')}${extraProps})`
             : '';
-          lines.push(`- ${tool.name} [${tool.qualifiedName}]${paramsDesc}${tool.description ? `: ${tool.description}` : ''}`);
+          const cleanDesc = tool.description
+            ? tool.description.replace(/\s+/g, ' ').trim()
+            : '';
+          const shortDesc = cleanDesc.length > 120 ? `${cleanDesc.slice(0, 117)}…` : cleanDesc;
+          const line = `- ${tool.name} [${tool.qualifiedName}]${paramsDesc}${shortDesc ? `: ${shortDesc}` : ''}`;
+          if (usedChars + line.length + 1 > detailBudget) {
+            compactRemaining.push(tool.name);
+            continue;
+          }
+          lines.push(line);
+          usedChars += line.length + 1;
+        }
+        if (compactRemaining.length > 0) {
+          const remainingBudget = Math.max(120, hardLimit - usedChars - 120);
+          let summary = `Other tools on ${state.config.name} (${compactRemaining.length}): ${compactRemaining.join(', ')}`;
+          if (summary.length > remainingBudget) {
+            summary = `${summary.slice(0, Math.max(80, remainingBudget - 40))}… (${compactRemaining.length} total)`;
+          }
+          lines.push(summary);
+          usedChars += summary.length + 1;
         }
       }
-      if (state.resources.length > 0) {
+
+      if (state.resources.length > 0 && usedChars < hardLimit - 160) {
         lines.push('Resources:');
+        usedChars += 11;
+        let omittedResources = 0;
         for (const res of state.resources) {
-          lines.push(`- ${res.uri} (${res.name})${res.description ? `: ${res.description}` : ''}`);
+          const cleanDesc = res.description ? res.description.replace(/\s+/g, ' ').trim() : '';
+          const shortDesc = cleanDesc.length > 100 ? `${cleanDesc.slice(0, 97)}…` : cleanDesc;
+          const line = `- ${res.uri} (${res.name})${shortDesc ? `: ${shortDesc}` : ''}`;
+          if (usedChars + line.length + 1 > hardLimit - 80) {
+            omittedResources += 1;
+            continue;
+          }
+          lines.push(line);
+          usedChars += line.length + 1;
+        }
+        if (omittedResources > 0) {
+          const note = `[+${omittedResources} more resource(s); call <list_mcp_resources> to view all]`;
+          lines.push(note);
+          usedChars += note.length + 1;
         }
       }
     }

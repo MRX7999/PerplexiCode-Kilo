@@ -7,7 +7,7 @@ import {
   hasFileOutputRedirection,
   isProtectedAgentConfigPath,
 } from '../agent/shellParser';
-import { resolveWorkspacePath, shellCommandPositions, splitCommandChain, stripHeredocBodies, stripLeadingCommandWrappers } from '../agent/tools';
+import { isInsideWorkspace, resolveWorkspacePath, shellCommandPositions, splitCommandChain, stripHeredocBodies, stripLeadingCommandWrappers, toPosixRelative } from '../agent/tools';
 import { CLAUDE_TOOL_NAMES, claudeToolName, EDIT_TOOLS, GateToolCall, GateVerdict, MCP_TOOLS, META_TOOLS, PermissionMode, READ_TOOLS, WEB_TOOLS } from './types';
 
 /**
@@ -201,7 +201,6 @@ export function pathGlobToRegex(glob: string): RegExp {
  * Patterns without a slash (".env", "*.pem") match the basename at any depth, like .gitignore.
  */
 export function pathMatches(specifier: string, absPath: string, root: string): boolean {
-  const posix = (value: string) => value.split(path.sep).join('/');
   let pattern = specifier.trim();
   let base: string;
   if (pattern.startsWith('//')) {
@@ -214,8 +213,8 @@ export function pathMatches(specifier: string, absPath: string, root: string): b
     base = root;
     pattern = pattern.replace(/^\.?\//, '');
   }
-  const rel = posix(path.relative(base, absPath));
-  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+  const rel = toPosixRelative(base, absPath);
+  if (rel.startsWith('..') || path.isAbsolute(rel) || /^[a-zA-Z]:/.test(rel)) {
     return false;
   }
   const target = rel || '.';
@@ -272,10 +271,7 @@ export interface ResolvedToolTarget {
 export function resolveTarget(tool: GateToolCall, cwd: string, additionalDirectories: string[] = []): ResolvedToolTarget {
   const category = toolCategory(tool.name);
   const roots = [cwd, ...additionalDirectories.map((dir) => resolveWorkspacePath(cwd, dir))];
-  const inside = (abs: string) => roots.some((root) => {
-    const rel = path.relative(root, abs);
-    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-  });
+  const inside = (abs: string) => roots.some((root) => isInsideWorkspace(root, abs));
   if (category === 'read' || category === 'edit') {
     const rawPath = (tool.params.path || '.').trim() || '.';
     const absPath = resolveWorkspacePath(cwd, rawPath);
@@ -297,10 +293,7 @@ export function resolveTarget(tool: GateToolCall, cwd: string, additionalDirecto
         return root;
       }
     });
-    const realInside = !realPath || realRoots.some((root) => {
-      const rel = path.relative(root, realPath!);
-      return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-    });
+    const realInside = !realPath || realRoots.some((root) => isInsideWorkspace(root, realPath!));
     return { category, absPath, realPath, insideWorkspace: inside(absPath) && realInside };
   }
   if (category === 'bash') {

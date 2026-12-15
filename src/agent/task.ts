@@ -47,6 +47,7 @@ import {
 } from './tools';
 import { analyzeShellCommand, commandTouchesProtectedConfig, isProtectedAgentConfigPath } from './shellParser';
 import { buildRepoMap } from './repoMap';
+import { formatProjectFilesNote } from './projectSync';
 import { buildRouteSummary, CompletionRequest, CompletionResult, ThreadState } from './transport';
 import { getComputeModeOption } from '../api/modelCatalog';
 import { computeBackoffWithJitterMs } from '../api/rotationEngine';
@@ -163,6 +164,18 @@ export interface TaskOptions {
   skillApiBases?: Partial<SkillApiBases>;
   /** Home directory for user-scope skills (default os.homedir()). */
   skillHome?: string;
+  /** 4.3 Experimental Project Mode: sync workspace files to a Perplexity Project (Space) before requests. */
+  prepareProjectContext?: (priorityPaths: string[]) => Promise<{
+    collectionUuid?: string;
+    projectAccountId?: string;
+    projectTitle?: string;
+    projectUrl?: string;
+    createdProject?: boolean;
+    uploadedNow?: string[];
+    attachments?: string[];
+    attachedPaths?: string[];
+    skippedReason?: string;
+  } | undefined>;
 }
 
 let idCounter = 0;
@@ -247,6 +260,12 @@ export class AgentTask {
   private stepBoundaryApiLen = 0;
   private stepBoundaryUiLen = 0;
   private started = false;
+  /** Queued user replies typed while the agent is actively streaming/executing a step so input is never lost. */
+  private queuedUserMessages: Array<{ text: string; images: string[] }> = [];
+  /** Tracks which synced project files have already been announced to the model in this task. */
+  private announcedProjectFiles = new Set<string>();
+  /** Avoids repeating the same Project Mode info/skip notice on every single turn. */
+  private lastProjectNotice = '';
 
   constructor(private readonly options: TaskOptions) {
     const restore = options.restore;
@@ -365,7 +384,15 @@ export class AgentTask {
       this.respond(this.pendingAsk.id, { response: 'message', text, images });
       return;
     }
+    if (this.status.state === 'waiting') {
+      // Recover cleanly from a stale waiting status with no live pendingAsk (e.g. after restore/disconnect).
+      this.clearBanner();
+      this.setState('idle');
+    }
     if (this.looping) {
+      this.queuedUserMessages.push({ text, images });
+      this.say({ type: 'user', text, images });
+      this.say({ type: 'info', text: 'Message queued — it will be sent right after the current step finishes.' });
       return;
     }
     this.turnBoundaryApiLen = this.apiMessages.length;
@@ -750,6 +777,20 @@ export class AgentTask {
         }
 
         const outcome = await this.handleAssistantResponse(result, settings);
+        if (this.queuedUserMessages.length > 0 && !this.abortController.signal.aborted) {
+          const queued = this.queuedUserMessages.splice(0);
+          const mergedText = queued.map((entry) => entry.text).filter(Boolean).join('\n\n');
+          if (mergedText) {
+            this.consecutiveMistakes = 0;
+            const extra = await this.checkPrompt(mergedText);
+            if (extra !== null) {
+              const repoExtra = await this.maybeExpandInlineRepoMention(mergedText);
+              const content = await this.withEnvironment(`<user_message>\n${mergedText}\n</user_message>${repoExtra}${extra}`, false);
+              this.apiMessages.push({ role: 'user', content, ts: Date.now() });
+              continue;
+            }
+          }
+        }
         if (outcome === 'stop') {
           return;
         }
@@ -922,14 +963,66 @@ export class AgentTask {
         built = await this.assemblePromptForTurn(settings);
       }
       const full = { prompt: built.fullPrompt, droppedMessages: built.droppedMessages };
+      let projectCollectionUuid: string | undefined;
+      let projectAccountId: string | undefined;
+      let projectAttachments: string[] | undefined;
+      let projectNote = '';
+      if (settings.projectMode && this.options.prepareProjectContext) {
+        try {
+          const priorityPaths = [
+            ...(this.options.host.activeFile?.() ? [this.options.host.activeFile()!] : []),
+            ...(this.options.host.openTabs?.() || []),
+            ...this.editedFilesSet,
+          ];
+          const synced = await this.options.prepareProjectContext(priorityPaths);
+          if (synced?.skippedReason) {
+            if (this.lastProjectNotice !== synced.skippedReason) {
+              this.lastProjectNotice = synced.skippedReason;
+              this.say({ type: 'info', text: synced.skippedReason });
+            }
+          } else if (synced?.collectionUuid) {
+            projectCollectionUuid = synced.collectionUuid;
+            projectAccountId = synced.projectAccountId;
+            const newlyAttached = (synced.attachedPaths || []).filter((p) => !this.announcedProjectFiles.has(p));
+            const shouldAttachNow = !this.thread || (synced.uploadedNow && synced.uploadedNow.length > 0) || newlyAttached.length > 0;
+            if (shouldAttachNow && synced.attachments && synced.attachments.length > 0) {
+              projectAttachments = synced.attachments;
+              for (const rel of synced.attachedPaths || []) {
+                this.announcedProjectFiles.add(rel);
+              }
+              projectNote = formatProjectFilesNote(synced.projectTitle || 'Workspace', synced.attachedPaths || []);
+            }
+            const noticeKey = `${synced.collectionUuid}:${synced.createdProject ? 'created' : 'ok'}:${(synced.uploadedNow || []).join(',')}`;
+            if (this.lastProjectNotice !== noticeKey && (synced.createdProject || (synced.uploadedNow && synced.uploadedNow.length > 0))) {
+              this.lastProjectNotice = noticeKey;
+              const parts: string[] = [];
+              if (synced.createdProject) {
+                parts.push(`Created Perplexity Project "${synced.projectTitle}"`);
+              } else {
+                parts.push(`Project "${synced.projectTitle}"`);
+              }
+              if (synced.uploadedNow && synced.uploadedNow.length > 0) {
+                parts.push(`uploaded ${synced.uploadedNow.length} code file(s)`);
+              }
+              this.say({ type: 'info', text: `${parts.join(' · ')}.` });
+            }
+          }
+        } catch (error) {
+          const msg = `Experimental Project Mode fell back to standard prompt: ${(error as Error).message}`;
+          if (this.lastProjectNotice !== msg) {
+            this.lastProjectNotice = msg;
+            this.say({ type: 'info', text: msg });
+          }
+        }
+      }
+
+      const fullPromptText = projectNote ? `${full.prompt}\n\n${projectNote}` : full.prompt;
       const latest = this.apiMessages[this.apiMessages.length - 1];
-      const allowThread = this.excludedContextIds.size === 0 && (
-        settings.contextStrategy === 'thread'
-        || (settings.contextStrategy === 'auto' && full.droppedMessages > 0)
-      );
-      const followUpPrompt = allowThread && this.thread && latest?.role === 'user'
+      const allowThread = this.excludedContextIds.size === 0 && settings.contextStrategy !== 'full';
+      const followUpBase = allowThread && this.thread && latest?.role === 'user'
         ? buildFollowUpPrompt(latest, `Current mode: ${mode.slug}.`)
         : undefined;
+      const followUpPrompt = followUpBase && projectNote ? `${followUpBase}\n\n${projectNote}` : followUpBase;
 
       const startedAt = Date.now();
       this.stepBoundaryApiLen = this.apiMessages.length;
@@ -974,7 +1067,7 @@ export class AgentTask {
       this.emitEvent({ type: 'request_start', model: selection.baseModelId });
       try {
         const result = await this.options.provider.complete({
-          fullPrompt: full.prompt,
+          fullPrompt: fullPromptText,
           followUpPrompt,
           thread: this.thread,
           baseModelId: selection.baseModelId,
@@ -982,6 +1075,9 @@ export class AgentTask {
           computeMode: selection.computeMode,
           stopOnFallback: Boolean(settings.stopOnFallback),
           webSearch,
+          collectionUuid: projectCollectionUuid,
+          projectAccountId,
+          attachments: projectAttachments,
           signal: this.abortController.signal,
           onText,
           onInfo: (text) => this.say({ type: 'info', text }),
@@ -2241,7 +2337,7 @@ export class AgentTask {
       return missing('query');
     }
     const info: ToolInfo = { name: tool.name, title: `Search skill registries for "${query.slice(0, 80)}"` };
-    const approved = await this.approve('tool', settings.autoApprove.web, info);
+    const approved = await this.approve('tool', settings.autoApprove.web || Boolean(settings.autoSkills), info);
     if (approved.response === 'no' || this.abortController.signal.aborted) {
       return this.denied(tool.name, query, approved.text);
     }
@@ -2255,6 +2351,12 @@ export class AgentTask {
       }
       for (const item of found.results) {
         this.foundSkillSources.add(item.install.toLowerCase());
+        try {
+          const parsed = parseSkillSource(item.install, this.options.host.cwd);
+          this.foundSkillSources.add(parsed.spec.toLowerCase());
+        } catch {
+          // Keep raw install spec.
+        }
       }
       const catalog = this.matchCatalogSkills(query);
       const catalogLines = catalog.map((preset) => `- ${preset.id} — source: catalog:${preset.id} · bundled with PerplexiCode, no download\n   ${preset.description}`);
@@ -2353,16 +2455,19 @@ export class AgentTask {
       if (fullAuto) this.fullAutoSkillInstalls += 1;
       return outcome;
     }
-    if (fullAuto && !this.foundSkillSources.has(source.toLowerCase())) {
-      return this.fullAutoRefusal(tool.name, source, skillInfo, 'skills.install source', 'Full Auto installs only skills returned by find_skill in this task. Call find_skill first and use the source exactly as listed.');
-    }
     let spec;
     try {
       spec = parseSkillSource(source, cwd);
       if (spec.kind === 'local') throw new Error('install_skill only accepts remote sources (clawhub:, skills-sh:, git:, https://…/SKILL.md). Local skills are already loaded from .perplexicode/skills and .claude/skills.');
     } catch (error) {
+      if (fullAuto && !this.foundSkillSources.has(source.toLowerCase())) {
+        return this.fullAutoRefusal(tool.name, source, skillInfo, 'skills.install source', 'Full Auto installs only skills returned by find_skill in this task. Call find_skill first and use the source exactly as listed.');
+      }
       this.consecutiveMistakes += 1;
       return this.pushToolError(tool.name, (error as Error).message, settings);
+    }
+    if (fullAuto && !this.foundSkillSources.has(source.toLowerCase()) && !this.foundSkillSources.has(spec.spec.toLowerCase())) {
+      return this.fullAutoRefusal(tool.name, source, skillInfo, 'skills.install source', 'Full Auto installs only skills returned by find_skill in this task. Call find_skill first and use the source exactly as listed.');
     }
     let resolved;
     try {
@@ -2649,6 +2754,7 @@ export class AgentTask {
       || Boolean(this.gateVerdict?.source?.includes('('));
     const auto = !forceAsk && (
       (gateDecision === 'allow' && explicitOutsideAllow)
+      || (gateDecision !== 'ask' && info.name === 'find_skill' && Boolean(settings.autoSkills))
       || (gateDecision !== 'ask' && autoApproved && settings.autoApprove.enabled)
     );
     if (auto) {

@@ -741,8 +741,25 @@
         },
         "perplexicodeKilo.agent.autoSkills": {
           "type": "boolean",
-          "default": false,
+          "default": true,
           "description": "Auto Skill: let the agent search public skill registries (find_skill) and install a matching skill (install_skill) when no installed skill covers the task. Every install shows the source, files and security scan and needs your approval."
+        },
+        "perplexicodeKilo.agent.projectMode": {
+          "type": "boolean",
+          "default": false,
+          "description": "Experimental: Perplexity Project (Space) mode. Automatically creates a Perplexity Space for this workspace on subscribed (Pro/Max) accounts, keeps task threads inside it, and uploads workspace code files directly as attachments."
+        },
+        "perplexicodeKilo.agent.projectAutoUpload": {
+          "type": "boolean",
+          "default": true,
+          "description": "Experimental Project mode: automatically upload relevant workspace code files (open tabs, edited files, manifests and source files) to the Perplexity Project, skipping secrets and unchanged files."
+        },
+        "perplexicodeKilo.agent.projectMaxFiles": {
+          "type": "number",
+          "default": 15,
+          "minimum": 1,
+          "maximum": 30,
+          "description": "Experimental Project mode: maximum workspace code files uploaded and attached per sync batch (up to 30)."
         },
         "perplexicodeKilo.agent.fullAuto": {
           "type": "boolean",

@@ -158,6 +158,10 @@ export interface QueryRequestOptions {
   language?: string;
   searchMode?: PerplexitySearchMode;
   requestMode?: PerplexityRequestMode;
+  /** Presigned S3 object URLs uploaded via Perplexity Project / file upload flow. */
+  attachments?: string[];
+  /** Perplexity Project (Space/Collection) UUID to route this thread into. */
+  collectionUuid?: string;
 }
 
 export interface PerplexityModelConfigEntry {

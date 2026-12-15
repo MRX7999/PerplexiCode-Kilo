@@ -30,6 +30,7 @@ export interface ThreadState extends FollowUpThread {
   accountId: string;
   modelId: string;
   searchMode?: PerplexitySearchMode;
+  collectionUuid?: string;
 }
 
 export interface RouteSummary {
@@ -59,6 +60,12 @@ export interface CompletionRequest {
   computeMode?: ComputeMode;
   /** F04: Stop the task instead of downgrading compute mode / model on fallback. */
   stopOnFallback?: boolean;
+  /** Experimental Project Mode: Perplexity Space UUID to route this thread into. */
+  collectionUuid?: string;
+  /** Account ID that owns `collectionUuid` (prevents sending one account's Space UUID to a failover account). */
+  projectAccountId?: string;
+  /** Presigned S3 object URLs uploaded directly as Project file attachments. */
+  attachments?: string[];
   signal: AbortSignal;
   onText?: (fullText: string, delta: string) => void;
   onInfo?: (message: string) => void;
@@ -387,6 +394,9 @@ export class PerplexityTransport {
           accountId: attempt.account.id,
           modelId: attempt.modelId,
           searchMode: attempt.searchMode,
+          collectionUuid: request.collectionUuid && (!request.projectAccountId || request.projectAccountId === attempt.account.id)
+            ? request.collectionUuid
+            : request.thread?.collectionUuid,
           lastBackendUuid: result.meta.backendUuid,
           readWriteToken: result.meta.readWriteToken,
           contextUuid: result.meta.contextUuid,
@@ -438,11 +448,14 @@ export class PerplexityTransport {
       let text = '';
       let settled = false;
       const citations = new Set<string>();
+      const sameProjectAccount = !request.projectAccountId || request.projectAccountId === attempt.account.id;
       const options: QueryRequestOptions = {
         sources: attempt.sources,
         searchMode: attempt.searchMode,
         requestMode: attempt.requestMode,
         followUp: attempt.useFollowUp && request.thread ? request.thread : undefined,
+        collectionUuid: sameProjectAccount ? (request.collectionUuid || request.thread?.collectionUuid) : undefined,
+        attachments: sameProjectAccount && request.attachments && request.attachments.length > 0 ? request.attachments : undefined,
       };
 
       const controller = client.streamQuery(prompt, attempt.modelId, {
@@ -590,6 +603,7 @@ export class PerplexityTransport {
         return {
           ...attempt,
           account: failover,
+          useFollowUp: false,
           fallbackReason: attempt.fallbackReason || `switched to account ${failover.alias}`,
         };
       }

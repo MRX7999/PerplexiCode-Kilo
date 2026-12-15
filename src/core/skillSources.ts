@@ -537,21 +537,43 @@ export interface SkillSearchResponse {
   errors: Array<{ registry: SkillRegistry; message: string }>;
 }
 
-export async function searchSkills(query: string, options: { fetch?: SkillHttpFetch; registries?: SkillRegistry[]; limit?: number; bases?: Partial<SkillApiBases> } = {}): Promise<SkillSearchResponse> {
-  const q = query.trim();
-  if (q.length < 2) throw new Error('Search query must have at least 2 characters.');
-  const fetcher = options.fetch || createSafeSkillFetch();
-  const bases = { ...DEFAULT_SKILL_API_BASES, ...(options.bases || {}) };
-  const limit = Math.max(1, Math.min(options.limit || 10, 50));
-  const registries = (options.registries && options.registries.length ? options.registries : SKILL_REGISTRIES).filter((entry) => SKILL_REGISTRIES.includes(entry));
+const QUERY_STOP_WORDS = new Set([
+  'a', 'an', 'the', 'for', 'with', 'and', 'or', 'to', 'in', 'of', 'on', 'by', 'from', 'how', 'use', 'using', 'skill', 'skills', 'agent', 'guide', 'best', 'practices',
+]);
+
+function deriveFallbackQueries(rawQuery: string): string[] {
+  const tokens = rawQuery
+    .toLowerCase()
+    .replace(/[^a-z0-9._+-]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter((token) => token.length >= 2 && !QUERY_STOP_WORDS.has(token));
+  const candidates: string[] = [];
+  if (tokens.length > 2) {
+    candidates.push(tokens.slice(0, 2).join(' '));
+  }
+  if (tokens.length >= 2) {
+    candidates.push(tokens[0]);
+  }
+  const normalizedRaw = rawQuery.trim().toLowerCase();
+  return [...new Set(candidates)].filter((entry) => entry.length >= 2 && entry !== normalizedRaw);
+}
+
+async function queryRegistriesOnce(
+  q: string,
+  registries: SkillRegistry[],
+  limit: number,
+  fetcher: SkillHttpFetch,
+  bases: SkillApiBases
+): Promise<{ lists: SkillSearchResult[][]; errors: SkillSearchResponse['errors'] }> {
   const errors: SkillSearchResponse['errors'] = [];
   const lists = await Promise.all(registries.map(async (registry): Promise<SkillSearchResult[]> => {
     try {
       if (registry === 'clawhub') {
         const data = await getJson<{ results?: Array<Record<string, any>> }>(fetcher, `${bases.clawhub}/api/v1/search?q=${encodeURIComponent(q)}&limit=${limit}`, 'ClawHub search');
         return (data.results || []).map((item): SkillSearchResult | undefined => {
-          const slug = String(item.slug || '');
-          const owner = String(item.ownerHandle || item.owner?.handle || '');
+          const slug = String(item.slug || item.native?.skill?.slug || '');
+          const owner = String(item.ownerHandle || item.owner?.handle || item.native?.ownerHandle || item.native?.owner?.handle || '');
           if (!slug) return undefined;
           const ref = item.install?.reference ? String(item.install.reference) : '';
           const install = item.install?.kind === 'skills-sh' && ref.startsWith('skills-sh:') ? ref : owner ? `clawhub:${owner}/${slug}` : `clawhub:${slug}`;
@@ -560,7 +582,7 @@ export async function searchSkills(query: string, options: { fetch?: SkillHttpFe
             registry,
             name: slug,
             install,
-            description: String(item.summary || item.native?.skill?.summary || '').slice(0, 300) || undefined,
+            description: String(item.summary || item.description || item.native?.skill?.summary || '').slice(0, 300) || undefined,
             owner: owner || undefined,
             installs: typeof item.downloads === 'number' ? item.downloads : undefined,
             suspicious: Boolean(item.native?.skill?.isSuspicious),
@@ -587,7 +609,10 @@ export async function searchSkills(query: string, options: { fetch?: SkillHttpFe
       return [];
     }
   }));
-  // Interleave registries, drop duplicates (ClawHub also lists skills.sh entries).
+  return { lists, errors };
+}
+
+function mergeSearchLists(lists: SkillSearchResult[][], limit: number): SkillSearchResult[] {
   const seen = new Set<string>();
   const results: SkillSearchResult[] = [];
   for (let i = 0; results.length < limit && lists.some((list) => i < list.length); i += 1) {
@@ -599,6 +624,66 @@ export async function searchSkills(query: string, options: { fetch?: SkillHttpFe
       if (results.length >= limit) break;
     }
   }
+  return results;
+}
+
+export async function searchSkills(query: string, options: { fetch?: SkillHttpFetch; registries?: SkillRegistry[]; limit?: number; bases?: Partial<SkillApiBases> } = {}): Promise<SkillSearchResponse> {
+  const q = query.trim();
+  if (q.length < 2) throw new Error('Search query must have at least 2 characters.');
+  const fetcher = options.fetch || createSafeSkillFetch();
+  const bases = { ...DEFAULT_SKILL_API_BASES, ...(options.bases || {}) };
+  const limit = Math.max(1, Math.min(options.limit || 10, 50));
+  const registries = (options.registries && options.registries.length ? options.registries : SKILL_REGISTRIES).filter((entry) => SKILL_REGISTRIES.includes(entry));
+
+  const primary = await queryRegistriesOnce(q, registries, limit, fetcher, bases);
+  const errors = [...primary.errors];
+  let results = mergeSearchLists(primary.lists, limit);
+
+  // If the full multi-word query had no hits on healthy registries, retry with shorter core keywords.
+  if (results.length === 0) {
+    const healthyRegistries = registries.filter((reg) => !errors.some((err) => err.registry === reg));
+    if (healthyRegistries.length > 0) {
+      for (const fallbackQ of deriveFallbackQueries(q)) {
+        const retry = await queryRegistriesOnce(fallbackQ, healthyRegistries, limit, fetcher, bases);
+        const merged = mergeSearchLists(retry.lists, limit);
+        if (merged.length > 0) {
+          results = merged;
+          break;
+        }
+      }
+    }
+  }
+
+  // Last-resort fallback: public GitHub search for repositories publishing SKILL.md when registries returned nothing.
+  if (results.length === 0) {
+    try {
+      const ghQuery = `${q} SKILL.md`;
+      const ghData = await getJson<{ items?: Array<Record<string, any>> }>(
+        fetcher,
+        `${bases.githubApi}/search/repositories?q=${encodeURIComponent(ghQuery)}&sort=stars&per_page=${Math.min(limit, 5)}`,
+        'GitHub skill search'
+      );
+      const ghResults = (ghData.items || []).map((item): SkillSearchResult | undefined => {
+        const fullName = String(item.full_name || '');
+        if (!/^[^/\s]+\/[^/\s]+$/.test(fullName)) return undefined;
+        return {
+          registry: registries[0] || 'skills-sh',
+          name: String(item.name || fullName.split('/')[1]),
+          install: `git:${fullName}`,
+          description: item.description ? String(item.description).slice(0, 300) : undefined,
+          owner: fullName.split('/')[0],
+          installs: typeof item.stargazers_count === 'number' ? item.stargazers_count : undefined,
+          url: String(item.html_url || `https://github.com/${fullName}`),
+        };
+      }).filter((entry): entry is SkillSearchResult => Boolean(entry));
+      if (ghResults.length > 0) {
+        results = ghResults.slice(0, limit);
+      }
+    } catch {
+      // GitHub search is strictly best-effort; ignore rate limits or offline mocks.
+    }
+  }
+
   return { results, errors };
 }
 

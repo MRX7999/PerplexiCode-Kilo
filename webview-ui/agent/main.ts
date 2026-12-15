@@ -82,6 +82,18 @@ interface AppState {
   library?: LibraryState;
   permissionMode?: string;
   worktree?: { enabled: boolean; preStartWarning?: string };
+  project?: {
+    enabled: boolean;
+    projectUuid?: string;
+    projectSlug?: string;
+    projectTitle?: string;
+    projectUrl?: string;
+    accountId?: string;
+    syncedFileCount: number;
+    syncedFiles: string[];
+    lastSyncedAt?: number;
+    lastError?: string;
+  };
 }
 
 interface McpServerEntry {
@@ -968,12 +980,14 @@ function renderComposer(): void {
   enhanceBtn.innerHTML = enhancing ? icons.spinner : icons.sparkle;
   const task = state.task;
   const busy = Boolean(task?.busy && task.status.state !== 'waiting');
+  const hasDraftText = input.value.trim().length > 0;
+  const showStop = busy && !hasDraftText;
   const sendBtn = $('send-btn');
-  sendBtn.innerHTML = busy ? icons.stop : icons.send;
-  sendBtn.title = busy ? 'Stop' : 'Send (Enter)';
-  sendBtn.classList.toggle('stop', busy);
+  sendBtn.innerHTML = showStop ? icons.stop : icons.send;
+  sendBtn.title = showStop ? 'Stop' : busy ? 'Queue message for next turn (Enter)' : 'Send (Enter)';
+  sendBtn.classList.toggle('stop', showStop);
   input.placeholder = task
-    ? (pendingAsk()?.ask?.kind === 'followup' ? 'Type your answer…' : busy ? 'PerplexiCode is working…' : 'Type a message… (@ to add context)')
+    ? (pendingAsk()?.ask?.kind === 'followup' ? 'Type your answer…' : busy ? 'PerplexiCode is working… type to queue a reply' : 'Type a message… (@ to add context)')
     : activePreset
       ? `${activePreset.title}: ${activePreset.needsInput ? 'add details' : 'optional details'}, then Enter to run`
       : activeAgent
@@ -1082,13 +1096,15 @@ function cycleWebSearch(): void {
   showToast(`Web search: ${next === null ? 'auto' : next ? 'on' : 'off'}`);
 }
 
-function send(): void {
+function send(fromButton = false): void {
   if (!state) return;
   const text = input.value.trim();
   const task = state.task;
   const busy = Boolean(task?.busy && task.status.state !== 'waiting');
-  if (busy) {
-    post({ type: 'abort' });
+  if (busy && !text) {
+    if (fromButton) {
+      post({ type: 'abort' });
+    }
     return;
   }
   if (!task && activePreset) {
@@ -1112,6 +1128,9 @@ function send(): void {
     return;
   }
   post({ type: 'sendMessage', text, agent: !task ? activeAgent : undefined });
+  if (busy) {
+    showToast('Message queued for the next turn');
+  }
   if (!task) {
     activeAgent = undefined;
   }
@@ -1119,6 +1138,7 @@ function send(): void {
   saveDraft();
   autoResize();
   stickToBottom = true;
+  renderComposer();
 }
 
 const sanitizeMcpSlashSegment = (raw: string) => raw.trim().replace(/[^a-zA-Z0-9._-]+/g, '_');
@@ -1403,9 +1423,27 @@ function renderSettings(): void {
         ${field('commandTimeoutSeconds', 'Command timeout (s)', '0 disables the timeout', number('commandTimeoutSeconds', s.commandTimeoutSec, 0, 3600))}
         ${field('terminalOutputLineLimit', 'Output line limit', 'Lines of command output sent to the model', number('terminalOutputLineLimit', s.terminalOutputLines, 20, 5000))}`;
       break;
-    case 'context':
+    case 'context': {
+      const proj = state.project;
+      const projSummary = proj?.projectTitle
+        ? `Linked Space: ${escapeHtml(proj.projectTitle)} · ${proj.syncedFileCount} file(s) synced${proj.lastError ? ` · ${escapeHtml(proj.lastError)}` : ''}`
+        : proj?.lastError
+          ? escapeHtml(proj.lastError)
+          : 'Creates a Perplexity Space automatically for your Pro/Max account on the next task and uploads workspace code files.';
       body = `
-        ${field('contextStrategy', 'Context strategy', 'Auto: resend the full task while it fits, then continue the Perplexity thread. Full: always resend. Thread: always use follow-ups.', select('contextStrategy', s.contextStrategy, [['auto', 'Auto'], ['full', 'Always full prompt'], ['thread', 'Perplexity thread follow-ups']]))}
+        ${field('contextStrategy', 'Context strategy', 'Auto: keep one Perplexity thread for the whole task using follow-ups, falling back to full context on errors or switches. Full: resend everything in a fresh chat each turn. Thread: always use follow-ups.', select('contextStrategy', s.contextStrategy, [['auto', 'Auto (single thread)'], ['full', 'Always full prompt'], ['thread', 'Perplexity thread follow-ups']]))}
+        ${field('autoSkills', 'Auto Skill (online search)', 'Allow the agent to search ClawHub, skills.sh and GitHub for task-relevant skills automatically and offer one-click installation', checkbox('autoSkills', s.autoSkills !== false))}
+        ${field('projectMode', 'Experimental: Perplexity Project mode', 'Auto-create a Perplexity Project (Space) for this workspace on your Pro/Max subscription and attach workspace code files directly', checkbox('projectMode', Boolean(s.projectMode)))}
+        ${field('projectAutoUpload', 'Project: auto-upload workspace files', 'Upload changed code files to the Perplexity Project before starting a task (skips secrets and binaries)', checkbox('projectAutoUpload', s.projectAutoUpload !== false))}
+        ${field('projectMaxFiles', 'Project: max files per sync', 'Maximum workspace files uploaded and attached per sync (1..30)', number('projectMaxFiles', s.projectMaxFiles ?? 15, 1, 30))}
+        <div class="field column">
+          <div class="field-label"><b>Project sync status</b><span class="muted">${projSummary}</span></div>
+          <div class="about-actions">
+            <button class="btn secondary small" data-action="syncProjectNow">Sync project files now</button>
+            ${proj?.projectUrl ? `<a class="btn ghost small" href="${escapeHtml(proj.projectUrl)}" target="_blank" rel="noreferrer">Open Space</a>` : ''}
+            ${proj?.projectUuid ? `<button class="btn ghost small" data-action="resetProject">Reset link</button>` : ''}
+          </div>
+        </div>
         ${field('maxPromptChars', 'Max prompt size (chars)', 'Older messages are dropped from the middle when the prompt is larger', number('maxPromptChars', s.maxPromptChars, 8000, 400000))}
         ${field('repoMapEnabled', 'Repository map (@repo)', 'Symbols, signatures, imports and related tests, active file and current diff first', checkbox('repoMapEnabled', s.repoMapEnabled !== false))}
         ${field('repoMapMaxChars', 'Repository map budget (chars)', 'Hard character ceiling for the @repo block', number('repoMapMaxChars', s.repoMapMaxChars ?? 6000, 500, 60000))}
@@ -1420,6 +1458,7 @@ function renderSettings(): void {
         ${field('diffEnabled', 'Diff edits', 'Let the model use apply_diff (targeted SEARCH/REPLACE edits)', checkbox('diffEnabled', s.diffEnabled))}
         ${field('revealEditedFiles', 'Reveal edited files', 'Open files in the editor when the agent changes them', checkbox('revealEditedFiles', state.general.revealEditedFiles))}`;
       break;
+    }
     case 'prompts':
       body = `
         ${field('language', 'Language', 'Language for replies (auto = same as your message)', `<input class="text" data-setting-text="language" value="${escapeHtml(s.language)}">`)}
@@ -1872,7 +1911,7 @@ document.addEventListener('click', (event) => {
     post({ type: 'enhancePrompt', text: input.value });
     return;
   }
-  if (el.id === 'send-btn') { send(); return; }
+  if (el.id === 'send-btn') { send(true); return; }
   if (el.id === 'task-title-toggle') { titleExpanded = !titleExpanded; renderTaskHeader(); return; }
   if (el.id === 'task-export') { post({ type: 'exportTask', id: state?.task?.id }); return; }
   if (el.id === 'task-close') { post({ type: 'clearTask' }); return; }
@@ -2026,6 +2065,13 @@ document.addEventListener('click', (event) => {
     case 'discard-worktree':
       post({ type: 'discardWorktree', taskId: state?.task?.id });
       break;
+    case 'syncProjectNow':
+      post({ type: 'syncProjectNow' });
+      showToast('Syncing workspace files to Perplexity Project…');
+      break;
+    case 'resetProject':
+      post({ type: 'resetProject' });
+      break;
     case 'ctx-close':
       contextInspectionReport = undefined;
       renderContextModal();
@@ -2170,6 +2216,9 @@ input.addEventListener('input', () => {
   saveDraft();
   autoResize();
   updatePopups();
+  if (state?.task?.busy) {
+    renderComposer();
+  }
 });
 input.addEventListener('click', updatePopups);
 

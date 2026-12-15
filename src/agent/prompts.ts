@@ -358,6 +358,18 @@ Full Auto is on. Nobody is watching this task and no question will be answered, 
 `;
 }
 
+function autoSkillSection(tools: string[]): string {
+  const canInstall = tools.includes('install_skill');
+  return `====
+
+AUTO SKILL
+
+- When the task involves a specialized framework, library, file format (PDF/DOCX/XLSX/PPTX), cloud service, security tool, or workflow and no installed skill in SKILLS covers it, proactively call find_skill with a short 2–5 word query before guessing.${canInstall ? '\n- When find_skill returns a relevant skill, call install_skill with its exact source string, then read the installed SKILL.md with read_file and follow its instructions.' : ''}
+- Do not skip searching when a domain playbook would meaningfully improve accuracy.
+
+`;
+}
+
 export function buildSystemPrompt(options: {
   mode: ModeConfig;
   cwd: string;
@@ -439,7 +451,7 @@ MCP SERVERS
 
 ${mcpSection}
 
-` : ''}${options.fullAuto ? fullAutoSection(tools) : ''}====
+` : ''}${options.fullAuto ? fullAutoSection(tools) : (tools.includes('find_skill') ? autoSkillSection(tools) : '')}====
 
 MODES
 
@@ -482,11 +494,16 @@ ${instructions}
  * middle (the first task message is always kept) until the prompt fits maxPromptChars.
  */
 export function buildFullPrompt(systemPrompt: string, messages: ApiMessage[], maxPromptChars: number): { prompt: string; droppedMessages: number } {
-  const header = `${systemPrompt}\n\n====\n\nCONVERSATION SO FAR\n\nBelow is the conversation between you (ASSISTANT) and the user/tool results (USER). Continue it with your next ASSISTANT message.\n`;
+  const safeMaxChars = Math.max(8_000, maxPromptChars);
+  const maxSystemChars = Math.max(6_000, Math.floor(safeMaxChars * 0.55));
+  const boundedSystem = systemPrompt.length > maxSystemChars
+    ? truncateMiddle(systemPrompt, maxSystemChars)
+    : systemPrompt;
+  const header = `${boundedSystem}\n\n====\n\nCONVERSATION SO FAR\n\nBelow is the conversation between you (ASSISTANT) and the user/tool results (USER). Continue it with your next ASSISTANT message.\n`;
   const footer = '\n\n====\n\nWrite your next ASSISTANT message now. Use at most one tool, as raw XML, at the end of the message.';
   const render = (message: ApiMessage) => `\n[${message.role === 'user' ? 'USER' : 'ASSISTANT'}]\n${message.content}\n`;
 
-  const budget = Math.max(4000, maxPromptChars - header.length - footer.length);
+  const budget = Math.max(4000, safeMaxChars - header.length - footer.length);
   const rendered = messages.map(render);
   if (rendered.length === 0) {
     return { prompt: header + footer, droppedMessages: 0 };
