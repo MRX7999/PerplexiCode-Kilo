@@ -2,8 +2,9 @@ import type { ThreadState } from './transport';
 import type { TodoItem } from './toolParser';
 import type { ApiMessage } from './prompts';
 import type { ComputeMode } from '../api/types';
+import type { ModelRoutingConfig } from '../core/modelRouting';
 
-export type { ApiMessage, TodoItem };
+export type { ApiMessage, TodoItem, ModelRoutingConfig };
 
 export type DiffLine = { type: ' ' | '+' | '-' | '@'; text: string };
 
@@ -62,7 +63,7 @@ export interface UiMessage {
   suggestions?: Array<{ text: string; mode?: string }>;
   ask?: { kind: AskKind; resolved: boolean; response?: 'yes' | 'no' | 'message'; autoApproved?: boolean };
   status?: 'pending' | 'approved' | 'rejected' | 'done' | 'error' | 'running';
-  meta?: { model?: string; account?: string; citations?: string[]; promptChars?: number; followUp?: boolean; durationMs?: number; routeLine?: string };
+  meta?: { model?: string; account?: string; citations?: string[]; promptChars?: number; followUp?: boolean; durationMs?: number; routeLine?: string; routedRole?: string };
   checkpoint?: { seq: number; restored?: boolean };
   images?: string[];
 }
@@ -145,6 +146,8 @@ export interface AgentSettings {
   projectAutoUpload?: boolean;
   /** 4.3 Experimental: maximum workspace code files uploaded per sync batch (1..30). */
   projectMaxFiles?: number;
+  /** 4.4 Multi-Model Action Routing: assign different models/thinking/compute modes per role or action. */
+  modelRouting?: ModelRoutingConfig;
 }
 
 export interface WorktreeChangedFile {

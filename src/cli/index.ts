@@ -46,6 +46,17 @@ import {
   SystemKeychainMcpOAuthStore,
 } from '../core/mcpOAuth';
 import { findMcpCatalogEntry, installMcpCatalogEntry, MCP_CATALOG } from '../core/mcpCatalog';
+import {
+  applyModelRoutingPreset,
+  formatModelRouteRule,
+  formatModelRoutingSummary,
+  mergeModelRouting,
+  MODEL_ACTION_ROLES,
+  MODEL_ROUTING_PRESETS,
+  ModelActionRole,
+  ModelRoutingConfig,
+  parseModelRouteEntries,
+} from '../core/modelRouting';
 import { cliStores, parseCookieInput } from '../core/nodeStores';
 import { OpenAICompatibleProvider, openAIOptionsFromEnv } from '../core/openaiProvider';
 import { createPerplexityBackend } from '../core/perplexity';
@@ -146,6 +157,10 @@ export interface CliOptions {
   /** F24: Enable/disable cross-model review before attempt_completion, and optional reviewer model ID. */
   crossModelReview?: boolean;
   crossModelReviewModel?: string;
+  /** 4.4 Multi-model action routing: enable/disable, preset name, and repeatable `--model-route role=model[:thinking][@compute]` specs. */
+  modelRouting?: boolean;
+  modelRoutingPreset?: string;
+  modelRoutes: string[];
   /** 4.1 Auto Skill. */
   autoSkills?: boolean;
   /** 4.2 Full Auto: only this flag turns it on; settings files in a repository cannot. */
@@ -230,6 +245,7 @@ export function parseArgs(argv: string[]): CliOptions {
     bundle: false,
     yes: false,
     oauthScopes: [],
+    modelRoutes: [],
   };
   const positional: string[] = [];
   for (let i = 0; i < argv.length; i++) {
@@ -377,6 +393,9 @@ export function parseArgs(argv: string[]): CliOptions {
       case '--cross-review': case '--cross-model-review': options.crossModelReview = true; break;
       case '--no-cross-review': case '--no-cross-model-review': options.crossModelReview = false; break;
       case '--cross-review-model': options.crossModelReviewModel = value(); break;
+      case '--model-route': options.modelRoutes.push(value()); break;
+      case '--model-routing-preset': options.modelRoutingPreset = value().trim().toLowerCase(); break;
+      case '--no-model-routing': options.modelRouting = false; break;
       case '--auto-skills': options.autoSkills = true; break;
       case '--no-auto-skills': options.autoSkills = false; break;
       case '--full-auto': options.fullAuto = true; break;
@@ -435,6 +454,10 @@ Options:
   --disallowedTools <rules>   e.g. "Bash(git push:*)"
   --max-turns <n>             model requests before stopping; 0 = unlimited
   -m, --model <id>            model id (pcode models); --thinking for the thinking variant
+  --model-routing-preset <p>  multi-agent model matrix preset: balanced | flagship | speed
+  --model-route <spec>        per-action model override, repeatable: role=model[:thinking][@compute]
+                              (roles: architect, code, debug, review, ask, orchestrator, subtask, quickEdit, compact)
+  --no-model-routing          disable multi-model action routing from settings for this run
   --compute <mode>            Perplexity compute mode: search (default) | light | standard | high | ultra
                               (Computer / ASI harness) | research | labs — falls back to Search when
                               your plan does not include it
@@ -686,8 +709,8 @@ interface SessionBundle {
 
 /** "GPT-6 Astra · Computer high" style label used by the REPL header and environment details. */
 function withComputeLabel(label: (id: string, thinking: boolean) => string, computeMode: () => ComputeMode | undefined) {
-  return (id: string, thinking: boolean): string => {
-    const mode = computeMode();
+  return (id: string, thinking: boolean, overrideComputeMode?: ComputeMode): string => {
+    const mode = overrideComputeMode !== undefined ? overrideComputeMode : computeMode();
     if (!mode || mode === 'search') {
       return label(id, thinking);
     }
@@ -743,6 +766,37 @@ async function buildSession(options: CliOptions, ui: SessionUi): Promise<Session
     }
   }
   const computeMode = options.provider === 'perplexity' ? options.computeMode : undefined;
+  let effectiveModelRouting: ModelRoutingConfig | undefined = settings.modelRouting;
+  if (options.modelRoutingPreset) {
+    const presetConfig = applyModelRoutingPreset(options.modelRoutingPreset);
+    if (!presetConfig) {
+      throw new Error(
+        `Unknown model routing preset '${options.modelRoutingPreset}'. Use one of: ${MODEL_ROUTING_PRESETS.map((p) => p.id).join(', ')}.`
+      );
+    }
+    effectiveModelRouting = mergeModelRouting(effectiveModelRouting, presetConfig);
+  }
+  if (options.modelRoutes.length > 0) {
+    const parsedRoles: Partial<Record<ModelActionRole, typeof effectiveModelRouting extends undefined ? never : NonNullable<typeof effectiveModelRouting>['roles'][ModelActionRole]>> = {};
+    for (const rawSpec of options.modelRoutes) {
+      for (const entry of parseModelRouteEntries(rawSpec)) {
+        if (entry.rule) {
+          parsedRoles[entry.role] = entry.rule;
+        }
+      }
+    }
+    effectiveModelRouting = mergeModelRouting(effectiveModelRouting, { enabled: true, roles: parsedRoles });
+  }
+  if (options.modelRouting === false) {
+    effectiveModelRouting = effectiveModelRouting ? { ...effectiveModelRouting, enabled: false } : { enabled: false, roles: {} };
+  }
+  if (options.provider === 'perplexity' && effectiveModelRouting?.enabled) {
+    for (const [role, rule] of Object.entries(effectiveModelRouting.roles)) {
+      if (rule?.modelId && !getModelById(rule.modelId)) {
+        throw new Error(`Unknown model '${rule.modelId}' for action route '${role}'. Run \`pcode models\`.`);
+      }
+    }
+  }
   const extraAllow = [...options.allowedTools];
   const mcp = createMcpRegistry(options, trusted, (line) => ui.log(line));
   const mergedAgentSettings: AgentSettings = {
@@ -758,6 +812,7 @@ async function buildSession(options: CliOptions, ui: SessionUi): Promise<Session
     autoSkills: options.autoSkills ?? settings.autoSkills ?? false,
     fullAuto: Boolean(options.fullAuto),
     skillRegistries: settings.skillRegistries,
+    modelRouting: effectiveModelRouting,
   };
   let sessionRef: CoreSession | undefined;
   const session = new CoreSession({
@@ -855,7 +910,7 @@ class Printer {
           line(dim(`[route] ${message.meta.routeLine}`));
         }
         if (this.verbose && message.meta?.durationMs) {
-          line(dim(`↳ ${message.meta.model || ''}${message.meta.account ? ` · ${message.meta.account}` : ''} · ${(message.meta.durationMs / 1000).toFixed(1)}s`));
+          line(dim(`↳ ${message.meta.model || ''}${message.meta.routedRole ? ` [${message.meta.routedRole}]` : ''}${message.meta.account ? ` · ${message.meta.account}` : ''} · ${(message.meta.durationMs / 1000).toFixed(1)}s`));
         }
         break;
       case 'checkpoint':
@@ -1020,7 +1075,7 @@ class InteractiveUi implements SessionUi {
       completer: (line: string): [string[], string] => {
         if (!line.startsWith('/')) return [[], line];
         const builtins = [
-          '/help', '/mode', '/permissions', '/model', '/compute', '/mcp',
+          '/help', '/mode', '/permissions', '/model', '/route', '/compute', '/mcp',
           '/context', '/worktree', '/rewind', '/compact', '/clear', '/agents', '/skills',
           '/status', '/todos', '/resume', '/exit',
         ];
@@ -1301,7 +1356,8 @@ async function runHeadless(options: CliOptions): Promise<number> {
 const SLASH_HELP = `/help              this help
 /mode [slug]       show or switch agent mode (${MODES.map((m) => m.slug).join(', ')})
 /permissions [m]   show or switch permission mode (${PERMISSION_MODES.join(', ')})
-/model [id]        show or switch model
+/model [id]        show or switch default model
+/route [args]      show or configure multi-model action routing (on|off|preset <id>|role=model[:thinking][@compute]|reset)
 /compute [mode]    show or switch Perplexity compute mode (${COMPUTE_MODES.map((m) => m.id).join(', ')})
 /mcp [reconnect [name]]  MCP servers, their tools and resources
 /context [exclude|include <id>]  inspect next-request context, why items are included, and toggle exclusions
@@ -1461,6 +1517,60 @@ async function runInteractive(options: CliOptions): Promise<number> {
             out(dim(`model → ${arg}`));
           }
           break;
+        case 'route': {
+          const current = s.modelRouting || { enabled: false, roles: {} };
+          const trimmed = (arg || '').trim();
+          if (!trimmed || trimmed === 'status') {
+            out(`multi-model routing: ${current.enabled ? green('on') : dim('off')} · ${formatModelRoutingSummary(current)}`);
+            for (const meta of MODEL_ACTION_ROLES) {
+              const rule = current.roles[meta.id];
+              out(dim(`  ${meta.id.padEnd(13)} ${rule ? formatModelRouteRule(rule) : 'inherit default'}`));
+            }
+            break;
+          }
+          if (trimmed === 'on' || trimmed === 'off') {
+            s.setModelRouting({ ...current, enabled: trimmed === 'on' });
+            out(dim(`multi-model routing → ${trimmed}`));
+            break;
+          }
+          if (trimmed === 'reset' || trimmed === 'clear') {
+            s.setModelRouting({ ...current, roles: {} });
+            out(dim('cleared all per-action model overrides'));
+            break;
+          }
+          if (trimmed.startsWith('preset ')) {
+            const presetId = trimmed.slice('preset '.length).trim().toLowerCase();
+            const applied = applyModelRoutingPreset(presetId);
+            if (!applied) {
+              out(red(`unknown preset '${presetId}' — try: ${MODEL_ROUTING_PRESETS.map((p) => p.id).join(', ')}`));
+            } else {
+              s.setModelRouting(applied);
+              out(dim(`multi-model routing preset → ${presetId} (${formatModelRoutingSummary(applied)})`));
+            }
+            break;
+          }
+          try {
+            const nextRoles: ModelRoutingConfig['roles'] = { ...current.roles };
+            for (const token of trimmed.split(/\s+/)) {
+              for (const entry of parseModelRouteEntries(token)) {
+                if (options.provider === 'perplexity' && entry.rule?.modelId && !getModelById(entry.rule.modelId)) {
+                  throw new Error(`Unknown model '${entry.rule.modelId}' (see pcode models)`);
+                }
+                if (entry.rule) {
+                  nextRoles[entry.role] = entry.rule;
+                } else {
+                  delete nextRoles[entry.role];
+                }
+              }
+            }
+            const next: ModelRoutingConfig = { enabled: true, roles: nextRoles };
+            s.setModelRouting(next);
+            out(dim(`routes updated → ${formatModelRoutingSummary(next)}`));
+          } catch (error) {
+            out(red((error as Error).message));
+          }
+          break;
+        }
         case 'compact':
           try {
             const r = await s.compact(arg || undefined);
@@ -2315,6 +2425,7 @@ async function cmdDoctor(options: CliOptions): Promise<number> {
   ok(!projectDefinesHooks(options.cwd) || trusted, `project hooks: ${projectDefinesHooks(options.cwd) ? (trusted ? 'trusted' : 'defined but untrusted') : 'none'}`);
   ok(true, `verify command: ${settings.verify.command || 'none'}`);
   ok(true, `compute mode: ${settings.computeMode || process.env.PCODE_COMPUTE || 'search'}`);
+  ok(true, `multi-model routing: ${formatModelRoutingSummary(settings.modelRouting)}`);
   const mcpServers = loadMcpServers(options.cwd, { extraConfigs: options.mcpConfigs });
   const untrustedMcp = mcpServers.filter((server) => !server.disabled && server.type === 'stdio' && (server.scope === 'project' || server.scope === 'local') && !trusted);
   ok(untrustedMcp.length === 0, `MCP servers: ${mcpServers.length}${mcpServers.length ? ` (${mcpServers.map((server) => `${server.name}:${server.type}`).join(', ')})` : ''}${untrustedMcp.length ? ` · ${untrustedMcp.length} project stdio server(s) skipped until trusted` : ''}`);

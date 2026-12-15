@@ -1,5 +1,6 @@
 import { CompletionProvider } from './task';
 import { lineDiff } from './diffEngine';
+import type { ComputeMode } from '../api/types';
 
 export interface QuickEditPromptInput {
   filePath: string;
@@ -136,6 +137,8 @@ export class QuickEditStreamAssembler {
 export interface RunInlineQuickEditOptions {
   provider: CompletionProvider;
   baseModelId: string;
+  thinking?: boolean;
+  computeMode?: ComputeMode;
   filePath: string;
   languageId: string;
   fullDocumentText: string;
@@ -168,9 +171,9 @@ export async function runInlineQuickEdit(options: RunInlineQuickEditOptions): Pr
   const completion = await options.provider.complete({
     fullPrompt: prompt,
     baseModelId: options.baseModelId,
-    thinking: false,
+    thinking: Boolean(options.thinking),
     webSearch: false,
-    computeMode: 'search',
+    computeMode: options.computeMode || 'search',
     signal: options.signal,
     onText: (accumulatedText: string) => {
       const snap = assembler.update(accumulatedText);

@@ -1,4 +1,5 @@
 import { MODES } from '../agent/modes';
+import type { ComputeMode } from '../api/types';
 import { AgentTask, AskResponse, CompletionProvider, McpToolProvider } from '../agent/task';
 import type { TodoItem } from '../agent/toolParser';
 import type { AgentHost, CommandResult } from '../agent/tools';
@@ -10,6 +11,7 @@ import { compactMessages } from './compaction';
 import { CoreGate } from './gate';
 import { HookEngine, HookRunner } from './hooks';
 import { detectInterruptedWork, findSession, resumeNote, SessionJournal, sessionsDir } from './journal';
+import { ModelRoutingConfig, resolveActionModelSelection } from './modelRouting';
 import { NodeAgentHost } from './nodeHost';
 import { CoreSettings, loadSettings } from './settings';
 import { CoreEvent, PermissionMode } from './types';
@@ -46,7 +48,7 @@ export interface CoreSessionOptions {
   extraDeny?: string[];
   journal?: boolean;
   journalDir?: string;
-  getModelLabel?: (modelId: string, thinking: boolean) => string;
+  getModelLabel?: (modelId: string, thinking: boolean, computeMode?: ComputeMode) => string;
   /** Approval / question UI. Called once per unresolved ask. */
   onAsk: (task: AgentTask, message: UiMessage) => Promise<AskResponse>;
   onMessage?: (task: AgentTask, message: UiMessage) => void;
@@ -187,12 +189,6 @@ export class CoreSession {
         ? { worktreeRoot: worktreeIsolation.worktreeRoot, mainRepoRoot: worktreeIsolation.mainRepoRoot }
         : undefined,
     });
-    const selection = () => {
-      if (agent?.model) {
-        return { ...this.selection, baseModelId: agent.model };
-      }
-      return this.selection;
-    };
     const task = new AgentTask({
       host: taskHost,
       provider: this.options.provider,
@@ -211,11 +207,14 @@ export class CoreSession {
           this.options.agentSettings.crossModelReview ?? this.settings.crossModelReview ?? false,
         crossModelReviewModel:
           this.options.agentSettings.crossModelReviewModel ?? this.settings.crossModelReviewModel,
+        modelRouting:
+          this.options.agentSettings.modelRouting ?? this.settings.modelRouting,
       }),
-      getSelection: selection,
+      getSelection: () => this.selection,
       getModelLabel: this.options.getModelLabel || ((modelId) => modelId),
       mode: options.mode,
       parentId: options.parentId,
+      subagentModelId: agent?.model,
       restore: options.restore,
       gate,
       isSubtaskTarget: (slug) => this.agents.some((entry) => entry.name === slug),
@@ -422,13 +421,31 @@ export class CoreSession {
     return this.finish(task);
   }
 
-  /** Compacts the root task transcript with the current model. */
+  /** Current multi-model action routing configuration for this session. */
+  get modelRouting(): ModelRoutingConfig | undefined {
+    return this.options.agentSettings.modelRouting ?? this.settings.modelRouting;
+  }
+
+  /** Updates the active session's multi-model routing rules (used by CLI REPL `/route`). */
+  setModelRouting(config: ModelRoutingConfig | undefined): void {
+    this.options.agentSettings = {
+      ...this.options.agentSettings,
+      modelRouting: config,
+    };
+  }
+
+  /** Compacts the root task transcript with the current model (or `compact` action route). */
   async compact(focus?: string): Promise<{ before: number; after: number }> {
     const task = this.root;
     if (!task || task.isBusy) {
       throw new Error(task ? 'The task is running; compact it when it is idle.' : 'Nothing to compact yet.');
     }
-    const compacted = await compactMessages({ provider: this.options.provider, selection: this.selection, messages: task.apiMessages, focus });
+    const compactSelection = resolveActionModelSelection({
+      baseSelection: this.selection,
+      routing: this.modelRouting,
+      role: 'compact',
+    }).selection;
+    const compacted = await compactMessages({ provider: this.options.provider, selection: compactSelection, messages: task.apiMessages, focus });
     task.replaceHistory(compacted.messages);
     this.handleEvent(task, { type: 'compacted', before: compacted.before, after: compacted.after });
     return { before: compacted.before, after: compacted.after };

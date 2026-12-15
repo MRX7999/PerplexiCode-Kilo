@@ -5,7 +5,7 @@
 <img src="docs/visuals/hero.png" alt="PerplexiCode Kilo: one agent core for the IDE and pcode CLI, with MCP integrations and configurable approvals" width="100%" />
 
 [![Release](https://img.shields.io/github/v/release/MRX7999/PerplexiCode-Kilo?label=release&color=20b8cd)](https://github.com/MRX7999/PerplexiCode-Kilo/releases/latest)
-[![VS Code Marketplace](https://img.shields.io/badge/VS%20Code%20Marketplace-4.3.0-007acc)](https://marketplace.visualstudio.com/items?itemName=MRX7999.perplexicode-kilo)
+[![VS Code Marketplace](https://img.shields.io/badge/VS%20Code%20Marketplace-4.4.0-007acc)](https://marketplace.visualstudio.com/items?itemName=MRX7999.perplexicode-kilo)
 [![Open VSX](https://img.shields.io/open-vsx/v/MRX7999/perplexicode-kilo?label=Open%20VSX&color=a60ee5)](https://open-vsx.org/extension/MRX7999/perplexicode-kilo)
 [![Open VSX downloads](https://img.shields.io/open-vsx/dt/MRX7999/perplexicode-kilo?label=installs&color=5eead4)](https://open-vsx.org/extension/MRX7999/perplexicode-kilo)
 [![CI](https://img.shields.io/github/actions/workflow/status/MRX7999/PerplexiCode-Kilo/ci.yml?branch=master&label=CI)](https://github.com/MRX7999/PerplexiCode-Kilo/actions/workflows/ci.yml)
@@ -14,7 +14,7 @@
 [![Antigravity IDE](https://img.shields.io/badge/Antigravity%20IDE-supported-4285f4)](https://antigravity.google/download)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-[Overview](#features) · [Install](#install) · [Full Auto · 4.2](#42-full-auto) · [Auto Skill · 4.1](#41-auto-skill) · [What's new in 4.0](#40-remote-core-lsp-repl--quick-edit) · [3.5–3.8](#38-mcp-oauth-slash-prompts--cross-model-review) · [Interface & agents](#31-agents-skills--presets) · [MCP catalog](#34-mcp-catalog-security-and-parrot-os) · [MCP & compute](#33-mcp-servers-and-compute-modes) · [CLI](#30-headless-core--pcode-cli) · [Models](#models) · [Commands](#commands-and-shortcuts) · [Settings](#settings) · [Migrating to 4.0](#migrating-to-40) · [Build](#build-from-source) · [Help](#troubleshooting)
+[Overview](#features) · [Install](#install) · [Multi-Model Routing · 4.4](#44-multi-model-routing) · [Full Auto · 4.2](#42-full-auto) · [Auto Skill · 4.1](#41-auto-skill) · [What's new in 4.0](#40-remote-core-lsp-repl--quick-edit) · [3.5–3.8](#38-mcp-oauth-slash-prompts--cross-model-review) · [Interface & agents](#31-agents-skills--presets) · [MCP catalog](#34-mcp-catalog-security-and-parrot-os) · [MCP & compute](#33-mcp-servers-and-compute-modes) · [CLI](#30-headless-core--pcode-cli) · [Models](#models) · [Commands](#commands-and-shortcuts) · [Settings](#settings) · [Migrating to 4.0](#migrating-to-40) · [Build](#build-from-source) · [Help](#troubleshooting)
 
 [Core reference](docs/CORE-3.0.md) · [Security policy & threat model](SECURITY.md) · [Security & Parrot OS guide](docs/MCP-SECURITY-PARROT.md)
 
@@ -188,9 +188,45 @@ Sessions are kept in the editor's [SecretStorage](https://code.visualstudio.com/
 
 </details>
 
+<a id="44-multi-model-routing"></a>
+<details open>
+<summary><strong>What's new · 4.4</strong> · Multi-Model Action Routing (Multi-Agent Model Matrix)</summary>
+
+Run each action with the model that fits it best — plan with a deep reasoning model, write code with your fastest accurate coder, delegate subtasks to a lightweight worker, review diffs with a second model family, and compact context cheaply.
+
+| Action role | Used for |
+| --- | --- |
+| `architect` | Planning, specs, and architecture changes |
+| `code` | Implementation, file edits, and build/test runs |
+| `debug` | Root-cause analysis and bug fixes |
+| `review` | Code review mode and pre-completion cross-model review |
+| `ask` | Fast read-only Q&A and codebase explanations |
+| `orchestrator` | Task decomposition and parallel delegation |
+| `subtask` | Default model for spawned subagents (unless a `.md` subagent pins its own `model:`) |
+| `quickEdit` | Inline selection edits (`Ctrl+Shift+K` / `Cmd+Shift+K`) |
+| `compact` | Context summarization and compaction (`/compact`) |
+
+**Presets & precedence.** Open **Settings → Models** (or run **PerplexiCode: Configure Multi-Model Action Routing**) and pick **Balanced (Pro)**, **Flagship (Max)**, or **Fast & Lean**, or customize each role's model, thinking toggle, and compute tier individually. Precedence is: custom `.md` subagent `model:` → matching action role → `subtask` fallback → default composer model picker.
+
+**CLI & `settings.json`:**
+```bash
+# Apply a multi-agent preset for a headless or interactive run
+pcode --model-routing-preset balanced "Refactor the auth middleware and add tests"
+
+# Or override specific actions on the fly (role=model[:thinking][@compute])
+pcode --model-route architect=gpt6_2_sol:thinking --model-route code=claude55sonnet --model-route review=geminineon:thinking
+
+# Inside the interactive REPL
+/route
+/route preset flagship
+/route debug=gpt6_2_astra:thinking
+```
+
+</details>
+
 <a id="42-full-auto"></a>
 <a id="whats-new-in-42"></a>
-<details open>
+<details>
 <summary><strong>What's new · 4.2</strong> · Full Auto: give it the task, it gathers skills, decides and finishes</summary>
 
 <img src="docs/visuals/full-auto.png" alt="Full Auto flow: one prompt, find_skill and install with a clean scan only (max 3), work with no approvals and self-answered questions, finish with tests, lint, build and a list of assumptions. Runs without asking: commands including dynamic shell syntax, edits, MCP tools, web, subtasks. Refused, never asked: deny and ask rules, denied commands, sudo, protected configs, secrets, files outside the workspace. Stops by itself after 3 times the request limit, repeated API or tool errors, or the Stop button" width="100%" />
@@ -721,6 +757,7 @@ Max models unlock automatically for Max accounts. If a Max model is picked on a 
 | PerplexiCode: Update Model Catalog from Repository | Command Palette | Command Palette |
 | PerplexiCode: Install Skill from Source… | Command Palette, Library → Skills | Command Palette, Library → Skills |
 | PerplexiCode: Toggle Full Auto | Command Palette, **Full Auto** button above the composer | Command Palette, **Full Auto** button above the composer |
+| PerplexiCode: Configure Multi-Model Action Routing | Command Palette, model picker footer, Settings → Models | Command Palette, model picker footer, Settings → Models |
 | PerplexiCode: Compact Current Task · Set Permission Mode | Command Palette | Command Palette |
 | PerplexiCode: Share Accounts with CLI (pcode) | Command Palette | Command Palette |
 | PerplexiCode: Task History · Settings · Open in Editor Tab | view title bar | view title bar |
@@ -772,7 +809,9 @@ Max models unlock automatically for Max accounts. If a Max model is picked on a 
 | `perplexicodeKilo.agent.stopOnFallback` | `false` | Stop the task instead of falling back to another compute mode, model or account. |
 | `perplexicodeKilo.agent.crossModelReview` | `false` | Run an independent review of the git diff and `verify` status using a model from a different family before `attempt_completion`. |
 | `perplexicodeKilo.agent.crossModelReviewModel` | `""` | Optional preferred reviewer model ID for cross-model review (empty auto-selects another model family). |
-| `perplexicodeKilo.agent.autoSkills` | `false` | Auto Skill: offer `find_skill` / `install_skill` to the agent. Every install asks. |
+| `perplexicodeKilo.agent.modelRouting.enabled` | `false` | Multi-model action routing (multi-agent): route each action role to its configured model, thinking mode, and compute tier. |
+| `perplexicodeKilo.agent.modelRouting.roles` | `{}` | Per-action model overrides keyed by `architect`, `code`, `debug`, `review`, `ask`, `orchestrator`, `subtask`, `quickEdit`, `compact`. |
+| `perplexicodeKilo.agent.autoSkills` | `true` | Auto Skill: offer `find_skill` / `install_skill` to the agent. Every install asks. |
 | `perplexicodeKilo.agent.fullAuto` | `false` | Full Auto: never wait for approval or answers; guardrails are refused instead of asked; clean skills found by `find_skill` are installed (max 3 per task). User settings only. |
 | `perplexicodeKilo.agent.skillRegistries` | `["clawhub", "skills-sh"]` | Registries used by `find_skill` and Library → Skills → Search online. |
 | `perplexicodeKilo.rotation.maxRequestsPerMinute` | `12` | Conservative per-account RPM cap before rotating or throttling. |

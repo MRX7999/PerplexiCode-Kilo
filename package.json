@@ -1,8 +1,8 @@
 {
   "name": "perplexicode-kilo",
   "displayName": "PerplexiCode Kilo",
-  "description": "Kilo Code-style autonomous coding agent (Code / Architect / Ask / Debug / Orchestrator / Review modes, tools, diffs, checkpoints, auto-approve) powered by your Perplexity Pro/Max subscription and its latest models.",
-  "version": "4.3.0",
+  "description": "Kilo Code-style autonomous coding agent (Code / Architect / Ask / Debug / Orchestrator / Review modes, multi-model action routing, tools, diffs, checkpoints, auto-approve) powered by your Perplexity Pro/Max subscription and its latest models.",
+  "version": "4.4.0",
   "publisher": "MRX7999",
   "engines": {
     "vscode": "^1.85.0"
@@ -83,6 +83,11 @@
         "title": "Settings",
         "category": "PerplexiCode",
         "icon": "$(gear)"
+      },
+      {
+        "command": "perplexicodeKilo.configureModelRouting",
+        "title": "Configure Multi-Model Action Routing",
+        "category": "PerplexiCode"
       },
       {
         "command": "perplexicodeKilo.library",
@@ -760,6 +765,42 @@
           "minimum": 1,
           "maximum": 30,
           "description": "Experimental Project mode: maximum workspace code files uploaded and attached per sync batch (up to 30)."
+        },
+        "perplexicodeKilo.agent.modelRouting.enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Multi-model action routing (multi-agent): automatically switch models, thinking mode, and compute tier based on the active action role (architect, code, debug, review, ask, orchestrator, subtask, quickEdit, compact)."
+        },
+        "perplexicodeKilo.agent.modelRouting.roles": {
+          "type": "object",
+          "default": {},
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "string",
+                "description": "Shorthand spec: modelId[:thinking|:nothinking][@computeMode]"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "modelId": {
+                    "type": "string",
+                    "description": "Model ID from the Perplexity or OpenAI-compatible catalog (empty inherits the default picker)."
+                  },
+                  "thinking": {
+                    "type": "boolean",
+                    "description": "Optional thinking override for this action role."
+                  },
+                  "computeMode": {
+                    "type": "string",
+                    "enum": ["search", "light", "standard", "high", "ultra", "computer", "research", "agentic_research", "labs"],
+                    "description": "Optional Perplexity compute mode override for this action role."
+                  }
+                }
+              }
+            ]
+          },
+          "description": "Per-action model overrides keyed by role (architect, code, debug, review, ask, orchestrator, subtask, quickEdit, compact). Empty or omitted roles inherit the default model picker."
         },
         "perplexicodeKilo.agent.fullAuto": {
           "type": "boolean",

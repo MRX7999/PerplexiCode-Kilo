@@ -1267,7 +1267,13 @@ function getMergedCatalog(): ModelInfo[] {
   for (const template of MODEL_TEMPLATES) {
     merged.set(template.id, stripTemplateMetadata(template));
   }
-  for (const model of runtimeCatalog.values()) {
+  const source =
+    runtimeCatalog.size > 0
+      ? runtimeCatalog.values()
+      : buildingBundledCatalog
+        ? []
+        : getFallbackModelCatalog();
+  for (const model of source) {
     merged.set(model.id, model);
   }
   return [...merged.values()];

@@ -22,7 +22,7 @@ interface UiMessage {
   suggestions?: Array<{ text: string; mode?: string }>;
   ask?: { kind: AskKind; resolved: boolean; response?: string; autoApproved?: boolean };
   status?: 'pending' | 'approved' | 'rejected' | 'done' | 'error' | 'running';
-  meta?: { model?: string; account?: string; citations?: string[]; promptChars?: number; followUp?: boolean; durationMs?: number; routeLine?: string };
+  meta?: { model?: string; account?: string; citations?: string[]; promptChars?: number; followUp?: boolean; durationMs?: number; routeLine?: string; routedRole?: string };
   checkpoint?: { seq: number; restored?: boolean };
 }
 
@@ -71,6 +71,11 @@ interface AppState {
   selection: {
     modelId: string; thinking: boolean; webSearch: boolean | null; modelLabel: string; modeWebSearchDefault: boolean;
     computeMode?: string; computeRoute?: { modelId: string; requiredPlan: string; quotaBucket: string };
+    activeRoute?: { routed: boolean; role: string | null; modelId: string; thinking: boolean; computeMode: string; label: string };
+  };
+  modelRoutingMeta?: {
+    roles: Array<{ id: string; label: string; shortLabel: string; description: string; category: string }>;
+    presets: Array<{ id: string; name: string; requiredPlan: 'pro' | 'max'; description: string; roles: Record<string, { modelId?: string; thinking?: boolean; computeMode?: string }> }>;
   };
   computeModes?: Array<{ id: string; label: string; shortLabel: string; description: string; requiredPlan: string; quotaBucket: string }>;
   mcp?: McpState;
@@ -353,6 +358,9 @@ window.addEventListener('message', (event) => {
       input.focus();
       break;
     case 'view':
+      if (message.settingsTab) {
+        settingsTab = String(message.settingsTab);
+      }
       setView(message.view);
       break;
     case 'focusInput':
@@ -518,6 +526,7 @@ function messageHtml(message: UiMessage): string {
       ].filter(Boolean).join(' · ');
       return `<div class="api-req-wrap"><div class="api-req">${message.partial ? icons.spinner : message.status === 'error' ? `<span class="error-text">${icons.warning}</span>` : icons.api}
         <span class="api-title">${message.partial ? 'API Request…' : message.status === 'error' ? 'API Request Failed' : 'API Request'}</span>
+        ${meta.routedRole ? `<span class="badge routed">${escapeHtml(String(meta.routedRole))}</span>` : ''}
         <span class="api-model">${escapeHtml(message.text || '')}</span><span class="muted">${detail}</span></div>
         ${meta.routeLine ? `<div class="api-route muted small">${escapeHtml(meta.routeLine)}</div>` : ''}</div>`;
     }
@@ -955,8 +964,15 @@ function renderComposer(): void {
   if (!state) return;
   const mode = state.modes.find((entry) => entry.slug === state!.mode) || state.modes[0];
   $('mode-btn').innerHTML = `${modeIcon(mode.icon)}<span>${escapeHtml(mode.name)}</span>${icons.chevronDown}`;
-  const model = state.models.find((entry) => entry.id === state!.selection.modelId);
-  $('model-btn').innerHTML = `${providerIcon(model?.provider, state.selection.modelId)}<span class="ellipsis">${escapeHtml(state.selection.modelLabel)}</span>${model?.requiredPlan === 'max' ? '<span class="badge max">Max</span>' : ''}${icons.chevronDown}`;
+  const activeRoute = state.selection.activeRoute;
+  const effectiveModelId = activeRoute?.routed ? activeRoute.modelId : state.selection.modelId;
+  const effectiveLabel = activeRoute?.routed ? activeRoute.label : state.selection.modelLabel;
+  const model = state.models.find((entry) => entry.id === effectiveModelId);
+  const modelBtn = $('model-btn');
+  modelBtn.innerHTML = `${providerIcon(model?.provider, effectiveModelId)}<span class="ellipsis">${escapeHtml(effectiveLabel)}</span>${activeRoute?.routed ? `<span class="badge routed" title="Routed for ${escapeHtml(activeRoute.role || state.mode)}">${escapeHtml(activeRoute.role || 'Routed')}</span>` : ''}${model?.requiredPlan === 'max' ? '<span class="badge max">Max</span>' : ''}${icons.chevronDown}`;
+  modelBtn.title = activeRoute?.routed
+    ? `Active route for ${activeRoute.role || state.mode}: ${effectiveLabel} (default picker: ${state.selection.modelLabel})`
+    : `Model: ${state.selection.modelLabel}`;
   const computeId = state.selection.computeMode || 'search';
   const compute = (state.computeModes || []).find((entry) => entry.id === computeId);
   const computeBtn = $('compute-btn');
@@ -1085,7 +1101,7 @@ function renderModelMenu(): void {
   menu.innerHTML = `${surfaced.map(item).join('')}
     ${more.length > 0 ? `<button class="menu-item more-toggle" id="more-models">${icons.more}<span>More models</span><span class="spacer"></span><span class="muted">${more.length}</span>${showMoreModels ? icons.chevronDown : icons.chevronRight}</button>
     ${showMoreModels ? `<div class="more-models">${more.map(item).join('')}</div>` : ''}` : ''}
-    <div class="menu-foot muted">Model list snapshot ${escapeHtml(state.general.modelsSnapshot)} · <button class="link" data-action="refreshAccounts">refresh</button></div>`;
+    <div class="menu-foot muted">Model list snapshot ${escapeHtml(state.general.modelsSnapshot)} · <button class="link" data-action="settings-models">Multi-model routing</button> · <button class="link" data-action="refreshAccounts">refresh</button></div>`;
 }
 
 function cycleWebSearch(): void {
@@ -1397,14 +1413,75 @@ function renderSettings(): void {
         <button class="btn ghost small" data-action="manageAccounts">${icons.gear} Manage (refresh session, re-login)…</button>
         ${field('', 'Rotation strategy', 'How requests are distributed across accounts', `<select data-rotation>${[['round-robin', 'Round robin'], ['least-used', 'Least used'], ['failover-only', 'Failover only']].map(([v, l]) => `<option value="${v}" ${state!.general.rotationStrategy === v ? 'selected' : ''}>${l}</option>`).join('')}</select>`)}`;
       break;
-    case 'models':
+    case 'models': {
+      const routing = s.modelRouting || { enabled: false, roles: {} };
+      const rolesMeta = state.modelRoutingMeta?.roles || [];
+      const presetsMeta = state.modelRoutingMeta?.presets || [];
+      const configuredCount = Object.keys(routing.roles || {}).length;
+      const selectableModels = state.models.filter((m) => m.selectable);
+      const computeOptions: Array<[string, string]> = [
+        ['', 'Inherit compute'],
+        ...(state.computeModes || []).map((cm): [string, string] => [cm.id, cm.shortLabel || cm.label]),
+      ];
       body = `
+        <div class="route-card">
+          <div class="route-head">
+            <div>
+              <b>Multi-model action routing (Multi-agent)</b>
+              <div class="muted small">Pick a dedicated model, thinking toggle, and compute mode for each action: planning, coding, debugging, review, subagents, Quick Edit, and context compaction.</div>
+            </div>
+            <label class="switch"><input type="checkbox" data-setting="modelRouting.enabled" ${routing.enabled ? 'checked' : ''}><span></span></label>
+          </div>
+          <div class="route-presets">
+            ${presetsMeta.map((preset) => `
+              <button class="btn secondary small" data-route-preset="${escapeHtml(preset.id)}" title="${escapeHtml(preset.description)}">
+                ${escapeHtml(preset.name)} <span class="badge ${preset.requiredPlan === 'max' ? 'max' : ''}">${preset.requiredPlan === 'max' ? 'Max' : 'Pro'}</span>
+              </button>`).join('')}
+            ${configuredCount > 0 ? `<button class="btn ghost small" data-action="resetModelRouting">Clear (${configuredCount})</button>` : ''}
+          </div>
+          <div class="route-matrix ${routing.enabled ? '' : 'disabled'}">
+            ${rolesMeta.map((meta) => {
+              const rule = (routing.roles && routing.roles[meta.id]) || {};
+              const modelVal = typeof rule.modelId === 'string' ? rule.modelId : '';
+              const modelEntry = state!.models.find((m) => m.id === modelVal);
+              const thinkingVal = rule.thinking === true ? 'on' : rule.thinking === false ? 'off' : '';
+              const computeVal = typeof rule.computeMode === 'string' ? rule.computeMode : '';
+              const modelOptions: Array<[string, string]> = [
+                ['', 'Default picker'],
+                ...selectableModels.map((m): [string, string] => [m.id, `${m.label}${m.requiredPlan === 'max' ? ' (Max)' : ''}`]),
+              ];
+              if (modelVal && !modelOptions.some(([id]) => id === modelVal)) {
+                modelOptions.push([modelVal, `${modelEntry?.label || modelVal} (${modelVal})`]);
+              }
+              return `<div class="route-row" data-route-row="${escapeHtml(meta.id)}">
+                <div class="route-role">
+                  <b>${escapeHtml(meta.label)}</b>
+                  <span class="muted small">${escapeHtml(meta.description)}</span>
+                </div>
+                <div class="route-controls">
+                  <select data-route-role="${escapeHtml(meta.id)}" data-route-field="modelId" aria-label="${escapeHtml(meta.label)} model">
+                    ${modelOptions.map(([v, l]) => `<option value="${escapeHtml(v)}" ${v === modelVal ? 'selected' : ''}>${escapeHtml(l)}</option>`).join('')}
+                  </select>
+                  <select data-route-role="${escapeHtml(meta.id)}" data-route-field="thinking" aria-label="${escapeHtml(meta.label)} thinking">
+                    <option value="" ${thinkingVal === '' ? 'selected' : ''}>Thinking: inherit</option>
+                    <option value="on" ${thinkingVal === 'on' ? 'selected' : ''}>Thinking: on</option>
+                    <option value="off" ${thinkingVal === 'off' ? 'selected' : ''}>Thinking: off</option>
+                  </select>
+                  <select data-route-role="${escapeHtml(meta.id)}" data-route-field="computeMode" aria-label="${escapeHtml(meta.label)} compute mode">
+                    ${computeOptions.map(([v, l]) => `<option value="${escapeHtml(v)}" ${v === computeVal ? 'selected' : ''}>${escapeHtml(l)}</option>`).join('')}
+                  </select>
+                </div>
+              </div>`;
+            }).join('')}
+          </div>
+        </div>
         ${field('root.subscriptionPlan', 'Subscription plan', 'Auto-detect from the account, or force Max to unlock Max-only models when detection fails', select('root.subscriptionPlan', state.general.subscriptionPlan, [['auto', 'Auto-detect'], ['pro', 'Pro'], ['max', 'Max']]))}
         ${field('stopOnFallback', 'Stop instead of falling back', 'Stop the task instead of switching to another mode, model or account when the requested route is not available', checkbox('stopOnFallback', Boolean(s.stopOnFallback)))}
         ${field('webSearch', 'Web search', 'Auto: on for Ask/Architect, off for coding modes. The globe button overrides it per session.', select('webSearch', s.webSearch, [['auto', 'Auto (per mode)'], ['always', 'Always'], ['never', 'Never']]))}
         <div class="section-title">Available models (${state.models.length})</div>
         <div class="model-table">${state.models.map((model) => `<div class="model-row ${model.selectable ? '' : 'locked'}">${providerIcon(model.provider, model.id)}<span>${escapeHtml(model.label)}</span>${model.requiredPlan === 'max' ? '<span class="badge max">Max</span>' : ''}${model.supportsThinking ? '<span class="badge">Thinking</span>' : ''}<span class="spacer"></span><code class="muted">${escapeHtml(model.id)}</code></div>`).join('')}</div>`;
       break;
+    }
     case 'autoApprove':
       body = `
         ${field('fullAuto', 'Full Auto', 'Never wait for me: run commands, edits and tools without approval, answer questions on its own and install clean skills it finds. Deny rules, denied commands, sudo, protected configs, secrets and edits outside the workspace are refused instead of asked', checkbox('fullAuto', Boolean(s.fullAuto)))}
@@ -1856,7 +1933,7 @@ function setView(next: ViewName): void {
 
 document.addEventListener('click', (event) => {
   const target = event.target as HTMLElement;
-  const el = target.closest('[data-action],[data-ctx-toggle],[data-mode],[data-model],[data-toggle],[data-toggle-tool],[data-copy],[data-insert],[data-url],[data-file],[data-restore],[data-suggest],[data-ask-primary],[data-ask-secondary],[data-open-task],[data-delete-task],[data-export-task],[data-tab],[data-slash],[data-mention],[data-remove-account],[data-toggle-account],[data-run],[data-preset],[data-preset-delete],[data-install],[data-install-bundle],[data-skill-install],[data-lib-open],[data-lib-remove],[data-lib-tab],[data-lib-form],[data-agent-pick],[data-clear-chip],#more-models,#mode-btn,#model-btn,#compute-btn,[data-compute],[data-mcp-connect],[data-mcp-oauth-login],[data-mcp-oauth-logout],[data-mcp-remove],[data-mcp-file],[data-mcp-category],[data-mcp-catalog-install],#web-btn,#enhance-btn,#send-btn,#task-title-toggle,#task-export,#task-close,#todos-toggle,#aa-toggle') as HTMLElement | null;
+  const el = target.closest('[data-action],[data-route-preset],[data-ctx-toggle],[data-mode],[data-model],[data-toggle],[data-toggle-tool],[data-copy],[data-insert],[data-url],[data-file],[data-restore],[data-suggest],[data-ask-primary],[data-ask-secondary],[data-open-task],[data-delete-task],[data-export-task],[data-tab],[data-slash],[data-mention],[data-remove-account],[data-toggle-account],[data-run],[data-preset],[data-preset-delete],[data-install],[data-install-bundle],[data-skill-install],[data-lib-open],[data-lib-remove],[data-lib-tab],[data-lib-form],[data-agent-pick],[data-clear-chip],#more-models,#mode-btn,#model-btn,#compute-btn,[data-compute],[data-mcp-connect],[data-mcp-oauth-login],[data-mcp-oauth-logout],[data-mcp-remove],[data-mcp-file],[data-mcp-category],[data-mcp-catalog-install],#web-btn,#enhance-btn,#send-btn,#task-title-toggle,#task-export,#task-close,#todos-toggle,#aa-toggle') as HTMLElement | null;
 
   if (!target.closest('#model-menu') && !target.closest('#model-btn') && modelMenuOpen) {
     modelMenuOpen = false;
@@ -1981,6 +2058,10 @@ document.addEventListener('click', (event) => {
   if (data.openTask && !target.closest('[data-delete-task],[data-export-task]')) { post({ type: 'openTask', id: data.openTask }); setView('chat'); return; }
   if (data.deleteTask) { post({ type: 'deleteTask', id: data.deleteTask }); return; }
   if (data.exportTask) { post({ type: 'exportTask', id: data.exportTask }); return; }
+  if (data.routePreset) {
+    post({ type: 'applyModelRoutingPreset', presetId: data.routePreset });
+    return;
+  }
   if (data.tab) { settingsTab = data.tab; renderSettings(); return; }
   if (data.slash) { applySlash(data.slash, ''); slashState = undefined; renderPopup(); input.focus(); return; }
   if (data.mention) { insertMention(data.mention); return; }
@@ -2039,6 +2120,8 @@ document.addEventListener('click', (event) => {
     case 'history': setView('history'); break;
     case 'chat': setView('chat'); break;
     case 'settings-commands': settingsTab = 'commands'; setView('settings'); break;
+    case 'settings-models': settingsTab = 'models'; modelMenuOpen = false; setView('settings'); break;
+    case 'resetModelRouting': post({ type: 'resetModelRouting' }); break;
     case 'clearHistory': post({ type: 'clearHistory' }); break;
     case 'abort': post({ type: 'abort' }); break;
     case 'clearTask': post({ type: 'clearTask' }); break;
@@ -2131,6 +2214,23 @@ function postSettingFromControl(target: HTMLInputElement | HTMLSelectElement | H
     if (checked && !state?.settings.autoApprove.execute) {
       post({ type: 'updateSetting', key: 'autoApprove.execute', value: true });
     }
+    return true;
+  }
+  if (data.routeRole && data.routeField) {
+    const role = data.routeRole;
+    const existing = { ...((state?.settings?.modelRouting?.roles && state.settings.modelRouting.roles[role]) || {}) };
+    if (data.routeField === 'modelId') {
+      if (target.value) existing.modelId = target.value;
+      else delete existing.modelId;
+    } else if (data.routeField === 'thinking') {
+      if (target.value === 'on') existing.thinking = true;
+      else if (target.value === 'off') existing.thinking = false;
+      else delete existing.thinking;
+    } else if (data.routeField === 'computeMode') {
+      if (target.value) existing.computeMode = target.value;
+      else delete existing.computeMode;
+    }
+    post({ type: 'setModelRouteRole', role, rule: existing });
     return true;
   }
   if (data.setting) {

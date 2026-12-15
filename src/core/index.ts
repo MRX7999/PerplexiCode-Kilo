@@ -12,6 +12,7 @@ export * from './repoMapBench';
 export * from './worktree';
 export * from './mcpOAuth';
 export * from './crossReview';
+export * from './modelRouting';
 export * from './lsp';
 export * from './remoteCore';
 export * from './gate';

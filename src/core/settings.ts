@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { PERMISSION_MODES, PermissionMode } from './types';
+import { mergeModelRouting, ModelRoutingConfig } from './modelRouting';
 
 /**
  * Layered project settings, compatible with Claude Code's settings.json shape:
@@ -96,6 +97,8 @@ export interface CoreSettings {
   projectAutoUpload?: boolean;
   /** 4.3 Experimental Project Mode: max workspace files synced per batch (1..30). */
   projectMaxFiles?: number;
+  /** 4.4 Multi-Model Action Routing: per-role model/thinking/compute overrides. */
+  modelRouting?: ModelRoutingConfig;
   env: Record<string, string>;
   /** Execute up to N read-only tool calls from one model answer. 1 disables batching. */
   readBatchSize: number;
@@ -260,6 +263,9 @@ export function mergeLayer(target: CoreSettings, raw: Record<string, unknown>, a
   }
   if (typeof raw.projectMaxFiles === 'number' && Number.isFinite(raw.projectMaxFiles)) {
     target.projectMaxFiles = Math.max(1, Math.min(30, Math.floor(raw.projectMaxFiles)));
+  }
+  if (raw.modelRouting && typeof raw.modelRouting === 'object' && !Array.isArray(raw.modelRouting)) {
+    target.modelRouting = mergeModelRouting(target.modelRouting, raw.modelRouting);
   }
   if (typeof raw.readBatchSize === 'number') {
     target.readBatchSize = Math.max(1, Math.min(10, Math.floor(raw.readBatchSize)));
