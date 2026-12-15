@@ -81,9 +81,22 @@ export class TaskStore {
       return;
     }
     await fs.promises.mkdir(this.dir, { recursive: true });
-    const tmp = `${this.file(id)}.tmp`;
+    const target = this.file(id);
+    const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
     await fs.promises.writeFile(tmp, JSON.stringify(task), 'utf8');
-    await fs.promises.rename(tmp, this.file(id));
+    try {
+      await fs.promises.rename(tmp, target);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      // On Windows, rename over an existing file can fail with EPERM/EBUSY/EEXIST if antivirus or another handle reads it.
+      if (process.platform === 'win32' && (code === 'EPERM' || code === 'EBUSY' || code === 'EEXIST')) {
+        await fs.promises.copyFile(tmp, target);
+        await fs.promises.rm(tmp, { force: true }).catch(() => undefined);
+      } else {
+        await fs.promises.rm(tmp, { force: true }).catch(() => undefined);
+        throw err;
+      }
+    }
 
     const item: HistoryItem = {
       id: task.id,

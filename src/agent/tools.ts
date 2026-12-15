@@ -79,20 +79,35 @@ const BINARY_EXTENSIONS = new Set([
   '.woff', '.woff2', '.ttf', '.otf', '.eot', '.sqlite', '.db', '.vsix', '.node', '.o', '.a', '.pyc',
 ]);
 
+function normalizePathForCompare(p: string): string {
+  const resolved = path.resolve(p);
+  if (process.platform === 'win32' || /^[a-zA-Z]:[\\/]/.test(p)) {
+    return resolved.replace(/^([a-zA-Z]):/, (_, drive: string) => `${drive.toUpperCase()}:`);
+  }
+  return resolved;
+}
+
 export function resolveWorkspacePath(cwd: string, relPath: string): string {
-  const cleaned = relPath.trim().replace(/^["'`]|["'`]$/g, '').replace(/^@\//, '');
-  const expanded = cleaned.startsWith('~/') ? path.join(process.env.HOME || '', cleaned.slice(2)) : cleaned;
+  const cleaned = relPath.trim().replace(/^["'`]|["'`]$/g, '').replace(/^@[/\\]/, '');
+  const home = os.homedir() || process.env.HOME || process.env.USERPROFILE || '';
+  const expanded = (cleaned === '~' || cleaned.startsWith('~/') || cleaned.startsWith('~\\'))
+    ? path.join(home, cleaned.slice(2).replace(/\\/g, '/'))
+    : cleaned;
   return path.resolve(cwd, expanded);
 }
 
 export function toPosixRelative(cwd: string, absPath: string): string {
-  const rel = path.relative(cwd, absPath) || '.';
-  return rel.split(path.sep).join('/');
+  const rel = path.relative(normalizePathForCompare(cwd), normalizePathForCompare(absPath)) || '.';
+  return rel.replace(/\\/g, '/');
 }
 
 export function isInsideWorkspace(cwd: string, absPath: string): boolean {
-  const rel = path.relative(cwd, absPath);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  const normCwd = normalizePathForCompare(cwd);
+  const normAbs = normalizePathForCompare(absPath);
+  const rel = process.platform === 'win32'
+    ? path.win32.relative(normCwd.toLowerCase(), normAbs.toLowerCase())
+    : path.relative(normCwd, normAbs);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel) && !/^[a-zA-Z]:/.test(rel));
 }
 
 export function isBinaryPath(filePath: string): boolean {
@@ -251,7 +266,7 @@ function runRipgrep(rg: string, root: string, regex: string, filePattern: string
   });
 }
 
-function formatRipgrepJson(output: string, cwd: string): string {
+export function formatRipgrepJson(output: string, cwd: string): string {
   const byFile = new Map<string, string[]>();
   let matches = 0;
   for (const line of output.split('\n')) {
@@ -273,7 +288,7 @@ function formatRipgrepJson(output: string, cwd: string): string {
     }
     const rel = toPosixRelative(cwd, file);
     const list = byFile.get(rel) || [];
-    const text = (event.data.lines?.text || '').replace(/\n$/, '');
+    const text = (event.data.lines?.text || '').replace(/\r?\n$/, '');
     list.push(`${event.type === 'match' ? '>' : ' '}${String(event.data.line_number).padStart(5, ' ')} | ${text}`);
     byFile.set(rel, list);
     if (event.type === 'match') {
@@ -1039,31 +1054,49 @@ export function spawnShellCommand(
   return new Promise((resolve) => {
     const isWindows = process.platform === 'win32';
     const shell = isWindows ? (process.env.COMSPEC || 'cmd.exe') : (process.env.SHELL || '/bin/zsh');
-    const args = isWindows ? ['/d', '/s', '/c', command] : ['-l', '-c', command];
+    const args = isWindows ? ['/d', '/s', '/c', `"${command}"`] : ['-l', '-c', command];
     let output = '';
     let timedOut = false;
     let aborted = false;
     let finished = false;
     const child = cp.spawn(shell, args, {
       cwd,
-      env: { ...process.env, ...options.env, PAGER: 'cat', GIT_PAGER: 'cat', TERM: 'dumb', NO_COLOR: '1', CI: process.env.CI || '' },
+      env: {
+        ...process.env,
+        ...options.env,
+        PAGER: 'cat',
+        GIT_PAGER: 'cat',
+        TERM: 'dumb',
+        NO_COLOR: '1',
+        FORCE_COLOR: '0',
+        PYTHONIOENCODING: 'utf-8',
+        CI: process.env.CI || '',
+      },
       detached: !isWindows,
+      windowsVerbatimArguments: isWindows,
+      windowsHide: true,
     });
 
     const kill = () => {
       try {
         if (!isWindows && child.pid) {
           process.kill(-child.pid, 'SIGTERM');
+        } else if (isWindows && child.pid) {
+          cp.spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
         } else {
           child.kill('SIGTERM');
         }
       } catch {
-        child.kill('SIGKILL');
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // Process already exited.
+        }
       }
     };
 
     const onData = (chunk: Buffer) => {
-      const text = stripAnsi(chunk.toString());
+      const text = stripAnsi(chunk.toString('utf8')).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
       output += text;
       if (output.length > 2_000_000) {
         output = output.slice(-1_000_000);

@@ -86,10 +86,16 @@ export interface CoreSettings {
   crossModelReview?: boolean;
   /** 3.8 (F24): optional preferred reviewer model ID (must differ in family from author, else auto-selected). */
   crossModelReviewModel?: string;
-  /** 4.1 Auto Skill: offer find_skill / install_skill to the agent (default false). */
+  /** 4.1 Auto Skill: offer find_skill / install_skill to the agent (default true in VS Code). */
   autoSkills?: boolean;
   /** 4.1 Auto Skill: registries searched by find_skill. */
   skillRegistries?: Array<'clawhub' | 'skills-sh'>;
+  /** 4.3 Experimental Project Mode: auto-create a Perplexity Project (Space) and upload workspace files. */
+  projectMode?: boolean;
+  /** 4.3 Experimental Project Mode: auto-upload changed workspace files. */
+  projectAutoUpload?: boolean;
+  /** 4.3 Experimental Project Mode: max workspace files synced per batch (1..30). */
+  projectMaxFiles?: number;
   env: Record<string, string>;
   /** Execute up to N read-only tool calls from one model answer. 1 disables batching. */
   readBatchSize: number;
@@ -245,6 +251,15 @@ export function mergeLayer(target: CoreSettings, raw: Record<string, unknown>, a
   }
   if (Array.isArray(raw.skillRegistries)) {
     target.skillRegistries = raw.skillRegistries.filter((entry: unknown): entry is 'clawhub' | 'skills-sh' => entry === 'clawhub' || entry === 'skills-sh');
+  }
+  if (typeof raw.projectMode === 'boolean') {
+    target.projectMode = raw.projectMode;
+  }
+  if (typeof raw.projectAutoUpload === 'boolean') {
+    target.projectAutoUpload = raw.projectAutoUpload;
+  }
+  if (typeof raw.projectMaxFiles === 'number' && Number.isFinite(raw.projectMaxFiles)) {
+    target.projectMaxFiles = Math.max(1, Math.min(30, Math.floor(raw.projectMaxFiles)));
   }
   if (typeof raw.readBatchSize === 'number') {
     target.readBatchSize = Math.max(1, Math.min(10, Math.floor(raw.readBatchSize)));

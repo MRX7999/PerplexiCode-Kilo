@@ -149,7 +149,7 @@ export class PerplexityWebClient {
     const contextUuid = followUp?.contextUuid || meta.contextUuid || this._uuid();
     meta.contextUuid = contextUuid;
     const params: Record<string, unknown> = {
-      attachments: [],
+      attachments: options?.attachments ? [...options.attachments] : [],
       frontend_context_uuid: contextUuid,
       frontend_uuid: this._uuid(),
       is_incognito: false,
@@ -162,6 +162,13 @@ export class PerplexityWebClient {
       sources,
       version: API_VERSION,
     };
+    if (options?.collectionUuid) {
+      params.target_collection_uuid = options.collectionUuid;
+      params.target_thread_access_level = 1;
+      if (!followUp) {
+        params.query_source = 'collection';
+      }
+    }
     if (followUp) {
       params.query_source = 'followup';
       if (followUp.readWriteToken) {
@@ -225,7 +232,9 @@ export class PerplexityWebClient {
             if (res.statusCode && res.statusCode >= 500 && retryCount < MAX_RETRIES) {
               const delay = Math.pow(2, retryCount) * 1000;
               setTimeout(() => {
-                this._doRequest(query, meta, callbacks, options, abortController, retryCount + 1);
+                if (!abortController.signal.aborted) {
+                  this._doRequest(query, meta, callbacks, options, abortController, retryCount + 1);
+                }
               }, delay);
               return;
             }

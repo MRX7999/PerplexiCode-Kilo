@@ -63,7 +63,7 @@ export class NodeAgentHost implements AgentHost {
     if (this.rg === undefined) {
       try {
         const which = process.platform === 'win32' ? 'where rg' : 'command -v rg';
-        this.rg = cp.execSync(which, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], shell: process.platform === 'win32' ? undefined : '/bin/sh' }).split('\n')[0].trim() || null;
+        this.rg = cp.execSync(which, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], shell: process.platform === 'win32' ? undefined : '/bin/sh' }).split(/\r?\n/)[0].trim() || null;
       } catch {
         this.rg = null;
       }

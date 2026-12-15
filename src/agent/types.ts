@@ -139,6 +139,12 @@ export interface AgentSettings {
   fullAuto?: boolean;
   /** 4.1 Auto Skill: registries find_skill searches (clawhub, skills-sh). Default both. */
   skillRegistries?: Array<'clawhub' | 'skills-sh'>;
+  /** 4.3 Experimental: automatically create a Perplexity Project (Space) for the workspace and attach code files directly. */
+  projectMode?: boolean;
+  /** 4.3 Experimental: automatically upload key/open/modified workspace code files to the Perplexity Project. */
+  projectAutoUpload?: boolean;
+  /** 4.3 Experimental: maximum workspace code files uploaded per sync batch (1..30). */
+  projectMaxFiles?: number;
 }
 
 export interface WorktreeChangedFile {

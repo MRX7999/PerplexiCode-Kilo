@@ -260,7 +260,42 @@ export function assembleAndInspectPrompt(inputs: PromptAssemblyInputs): {
     });
   }
 
-  const systemPrompt = systemParts.join('\n\n');
+  const systemMaxChars = Math.max(6_000, Math.floor(maxPromptChars * 0.55));
+  let systemPrompt = systemParts.join('\n\n');
+  if (systemPrompt.length > systemMaxChars) {
+    // Trim optional/large system prompt sections so the user's task & latest messages always fit.
+    const trimOrder: Array<'mcp' | 'repo_map' | 'rules'> = ['mcp', 'repo_map', 'rules'];
+    for (const itemId of trimOrder) {
+      if (systemPrompt.length <= systemMaxChars) {
+        break;
+      }
+      const item = items.find((entry) => entry.id === itemId && !entry.excluded && entry.chars > 1200);
+      if (!item) {
+        continue;
+      }
+      const excess = systemPrompt.length - systemMaxChars;
+      const targetLen = Math.max(1200, item.chars - excess);
+      const rawBlock = itemId === 'mcp'
+        ? inputs.mcpSection
+        : itemId === 'rules'
+          ? inputs.rulesBlock
+          : (effectiveRepoMap ? `<repo_map>\n${effectiveRepoMap}\n</repo_map>` : undefined);
+      if (rawBlock && systemPrompt.includes(rawBlock)) {
+        const compacted = truncateMiddle(rawBlock, targetLen);
+        systemPrompt = systemPrompt.replace(rawBlock, compacted);
+        const saved = Math.max(0, rawBlock.length - compacted.length);
+        compactedCharsSaved += saved;
+        item.chars = compacted.length;
+        item.status = 'compacted';
+        item.compactionDetail = `Trimmed to preserve task budget (${rawBlock.length} → ${compacted.length} chars)`;
+      }
+    }
+    if (systemPrompt.length > systemMaxChars) {
+      const before = systemPrompt.length;
+      systemPrompt = truncateMiddle(systemPrompt, systemMaxChars);
+      compactedCharsSaved += Math.max(0, before - systemPrompt.length);
+    }
+  }
 
   // 5. Messages budget & windowing (strip inline <repo_map> when excluded or avoid double counting)
   const msgs = inputs.messages.map((m) => {
@@ -422,7 +457,7 @@ export function assembleAndInspectPrompt(inputs: PromptAssemblyInputs): {
     '==================== CONVERSATION ====================',
     transcript,
     '==================== NEXT ASSISTANT RESPONSE ====================',
-    'Respond now as the coding agent. Remember: emit plain Markdown explanation (optional) followed by AT MOST ONE XML tool call (`read_file`, `write_to_file`, `apply_diff`, `search_and_replace`, `insert_content`, `delete_file`, `list_files`, `search_files`, `execute_command`, `web_fetch`, `ask_followup_question`, `attempt_completion`, `update_todo_list`, `switch_mode`, `new_task`, `use_mcp_tool`, `access_mcp_resource`). Wait for the tool result in the next turn before continuing.',
+    'Respond now as the coding agent. Remember: emit plain Markdown explanation (optional) followed by AT MOST ONE XML tool call (`read_file`, `write_to_file`, `apply_diff`, `search_and_replace`, `insert_content`, `list_files`, `glob_files`, `search_files`, `list_code_definition_names`, `lsp`, `execute_command`, `web_fetch`, `find_skill`, `install_skill`, `ask_followup_question`, `attempt_completion`, `update_todo_list`, `switch_mode`, `new_task`, `use_mcp_tool`, `access_mcp_resource`, `list_mcp_resources`). Wait for the tool result in the next turn before continuing.',
   ].join('\n\n');
 
   return {

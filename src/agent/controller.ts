@@ -26,6 +26,13 @@ import { AccountManager } from '../storage/accountManager';
 import { runInlineQuickEdit } from './inlineQuickEdit';
 import { DEFAULT_MODE_SLUG, getModeBySlug, MODES } from './modes';
 import { AgentTask, AskResponse } from './task';
+import {
+  clearProjectSyncState,
+  loadProjectSyncState,
+  ProjectSyncStatusSummary,
+  projectUrlFor,
+  syncWorkspaceToProject,
+} from './projectSync';
 import { CoreBridge } from './coreBridge';
 import { compactMessages } from '../core/compaction';
 import { buildDiagnosticBundle, serializeDiagnosticBundle } from '../core/diagnostics';
@@ -110,6 +117,8 @@ export class AgentController implements vscode.Disposable {
   private readonly mcpOAuthStore: SecretStorageMcpOAuthStore;
   private readonly mcpOAuthAuthenticated = new Set<string>();
   private mcpCatalogInstalling = false;
+  /** 4.3 Experimental Project Mode cached status for the current workspace. */
+  private projectStatus?: ProjectSyncStatusSummary;
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -842,10 +851,112 @@ export class AgentController implements vscode.Disposable {
       maxParallelSubtasks: clamp(config.get<number>('maxParallelSubtasks', 3), 1, 16),
       crossModelReview: config.get<boolean>('crossModelReview', false),
       crossModelReviewModel: config.get<string>('crossModelReviewModel', '').trim() || undefined,
-      autoSkills: config.get<boolean>('autoSkills', false),
+      autoSkills: config.get<boolean>('autoSkills', true),
       fullAuto: config.get<boolean>('fullAuto', false),
       skillRegistries: config.get<Array<'clawhub' | 'skills-sh'>>('skillRegistries', ['clawhub', 'skills-sh']),
+      projectMode: config.get<boolean>('projectMode', false),
+      projectAutoUpload: config.get<boolean>('projectAutoUpload', true),
+      projectMaxFiles: clamp(config.get<number>('projectMaxFiles', 15), 1, 30),
     };
+  }
+
+  private async refreshProjectStatus(): Promise<ProjectSyncStatusSummary> {
+    const enabled = Boolean(this.getSettings().projectMode);
+    const root = this.workspaceRoot();
+    if (!root) {
+      this.projectStatus = { enabled, syncedFileCount: 0, syncedFiles: [] };
+      return this.projectStatus;
+    }
+    const saved = await loadProjectSyncState(root);
+    const files = saved ? Object.keys(saved.files).sort() : [];
+    this.projectStatus = {
+      enabled,
+      projectUuid: saved?.projectUuid,
+      projectSlug: saved?.projectSlug,
+      projectTitle: saved?.projectTitle,
+      projectUrl: saved ? projectUrlFor(saved.projectUuid, saved.projectSlug) : undefined,
+      accountId: saved?.accountId,
+      syncedFileCount: files.length,
+      syncedFiles: files,
+      lastSyncedAt: saved?.lastSyncedAt,
+      lastError: this.projectStatus?.lastError,
+    };
+    return this.projectStatus;
+  }
+
+  private async prepareProjectForWorkspace(
+    workspaceRoot: string,
+    priorityPaths: string[],
+    forceResync = false
+  ): Promise<{
+    collectionUuid?: string;
+    projectAccountId?: string;
+    projectTitle?: string;
+    projectUrl?: string;
+    createdProject?: boolean;
+    uploadedNow?: string[];
+    attachments?: string[];
+    attachedPaths?: string[];
+    skippedReason?: string;
+  } | undefined> {
+    const settings = this.getSettings();
+    if (!settings.projectMode && !forceResync) {
+      return undefined;
+    }
+    const accounts = this.accountManager.getAccounts().filter((a) => a.status !== 'disabled' && a.status !== 'expired');
+    const threadAccountId = this.currentTask?.thread?.accountId;
+    const preferredAccount =
+      (threadAccountId ? accounts.find((a) => a.id === threadAccountId) : undefined)
+      || accounts.find((a) => a.capabilities?.plan === 'max' || a.capabilities?.plan === 'pro' || a.capabilities?.plan === 'enterprise')
+      || accounts[0];
+    if (!preferredAccount) {
+      return { skippedReason: 'Project Mode skipped: no active Perplexity account is connected.' };
+    }
+    const planSetting = readSetting<string>('perplexicodeKilo.subscriptionPlan', 'auto');
+    const subscriptionOverride = planSetting === 'pro' || planSetting === 'max' ? planSetting : 'auto';
+    try {
+      const result = await syncWorkspaceToProject({
+        workspaceRoot,
+        account: preferredAccount,
+        subscriptionOverride,
+        priorityPaths,
+        autoUpload: settings.projectAutoUpload !== false,
+        maxFiles: settings.projectMaxFiles ?? 15,
+        forceResync,
+      });
+      this.projectStatus = {
+        enabled: Boolean(settings.projectMode),
+        projectUuid: result.collectionUuid || undefined,
+        projectTitle: result.projectTitle || undefined,
+        projectUrl: result.projectUrl,
+        accountId: preferredAccount.id,
+        syncedFileCount: result.attachedPaths.length,
+        syncedFiles: result.attachedPaths,
+        lastSyncedAt: result.collectionUuid ? Date.now() : undefined,
+        lastError: result.skippedReason,
+      };
+      this.postState();
+      return {
+        collectionUuid: result.collectionUuid || undefined,
+        projectAccountId: preferredAccount.id,
+        projectTitle: result.projectTitle || undefined,
+        projectUrl: result.projectUrl,
+        createdProject: result.createdProject,
+        uploadedNow: result.uploadedNow,
+        attachments: result.attachments,
+        attachedPaths: result.attachedPaths,
+        skippedReason: result.skippedReason,
+      };
+    } catch (error) {
+      const msg = (error as Error).message || String(error);
+      this.projectStatus = {
+        ...(this.projectStatus || { enabled: Boolean(settings.projectMode), syncedFileCount: 0, syncedFiles: [] }),
+        enabled: Boolean(settings.projectMode),
+        lastError: msg,
+      };
+      this.postState();
+      throw error;
+    }
   }
 
   /**
@@ -1055,6 +1166,7 @@ export class AgentController implements vscode.Disposable {
         return compute ? `${getModelLabel(modelId, thinking)} · ${getComputeModeOption(compute).label}` : getModelLabel(modelId, thinking);
       },
       mcp: this.mcpFor(effectiveCwd),
+      prepareProjectContext: (priorityPaths) => this.prepareProjectForWorkspace(effectiveCwd, priorityPaths),
       mode: agent ? agent.mode : options.mode,
       parentId: options.parentId,
       restore: options.restore,
@@ -1321,7 +1433,7 @@ export class AgentController implements vscode.Disposable {
     }
     const attachments: string[] = [];
     const seen = new Set<string>();
-    const regex = /(^|\s)@(\/[^\s]+|problems|git-changes|selection)(?=\s|$|[,.;:!?])/g;
+    const regex = /(^|\s)@([/\\][^\s]+|problems|git-changes|selection)(?=\s|$|[,.;:!?])/g;
     let match: RegExpExecArray | null;
     while ((match = regex.exec(text)) !== null) {
       const mention = match[2];
@@ -1334,16 +1446,17 @@ export class AgentController implements vscode.Disposable {
           const host = new VsCodeAgentHost(root, () => false);
           attachments.push(`<workspace_diagnostics>\n${await host.getWorkspaceProblems()}\n</workspace_diagnostics>`);
         } else if (mention === 'git-changes') {
-          const diff = await runGit(root, ['--no-pager', 'diff', 'HEAD', '--stat', '--patch', '--no-color']);
-          attachments.push(`<git_working_state>\n${(await runGit(root, ['status', '--short'])).trim()}\n\n${truncate(diff, 40000)}\n</git_working_state>`);
+          const diff = (await runGit(root, ['--no-pager', 'diff', 'HEAD', '--stat', '--patch', '--no-color'])).replace(/\r\n/g, '\n');
+          attachments.push(`<git_working_state>\n${(await runGit(root, ['status', '--short'])).replace(/\r\n/g, '\n').trim()}\n\n${truncate(diff, 40000)}\n</git_working_state>`);
         } else if (mention === 'selection') {
           const editor = vscode.window.activeTextEditor;
           if (editor && !editor.selection.isEmpty) {
             const rel = toPosixRelative(root, editor.document.uri.fsPath);
-            attachments.push(`<selection path="${rel}" lines="${editor.selection.start.line + 1}-${editor.selection.end.line + 1}">\n${editor.document.getText(editor.selection)}\n</selection>`);
+            const selectedText = editor.document.getText(editor.selection).replace(/\r\n/g, '\n');
+            attachments.push(`<selection path="${rel}" lines="${editor.selection.start.line + 1}-${editor.selection.end.line + 1}">\n${selectedText}\n</selection>`);
           }
         } else {
-          const rel = mention.slice(1);
+          const rel = mention.slice(1).replace(/\\/g, '/');
           const abs = resolveWorkspacePath(root, rel);
           const host = new VsCodeAgentHost(root, () => false);
           const stat = await vscode.workspace.fs.stat(vscode.Uri.file(abs));
@@ -1819,6 +1932,42 @@ export class AgentController implements vscode.Disposable {
         }
         break;
       }
+      case 'syncProjectNow': {
+        const root = this.workspaceRoot();
+        if (!root) {
+          this.post({ type: 'toast', text: 'Open a workspace folder first to sync files to a Perplexity Project.' }, webview);
+          break;
+        }
+        try {
+          const openTabs = vscode.workspace.textDocuments
+            .filter((doc) => doc.uri.scheme === 'file')
+            .map((doc) => toPosixRelative(root, doc.uri.fsPath));
+          const result = await this.prepareProjectForWorkspace(root, openTabs, Boolean(message.force));
+          if (result?.skippedReason) {
+            this.post({ type: 'toast', text: result.skippedReason }, webview);
+          } else if (result?.collectionUuid) {
+            const uploadedCount = result.uploadedNow?.length || 0;
+            const totalCount = result.attachedPaths?.length || 0;
+            this.post({
+              type: 'toast',
+              text: `${result.createdProject ? 'Created' : 'Synced'} Project "${result.projectTitle}": ${uploadedCount} uploaded, ${totalCount} ready.`,
+            }, webview);
+          }
+        } catch (error) {
+          this.post({ type: 'toast', text: `Project sync failed: ${(error as Error).message}` }, webview);
+        }
+        break;
+      }
+      case 'resetProject': {
+        const root = this.workspaceRoot();
+        if (root) {
+          await clearProjectSyncState(root);
+        }
+        this.projectStatus = { enabled: Boolean(this.getSettings().projectMode), syncedFileCount: 0, syncedFiles: [] };
+        this.post({ type: 'toast', text: 'Linked Perplexity Project cache cleared.' }, webview);
+        this.postState();
+        break;
+      }
       case 'insertCode': {
         const editor = vscode.window.activeTextEditor;
         if (editor) {
@@ -2079,6 +2228,14 @@ export class AgentController implements vscode.Disposable {
         }
         return { enabled, preStartWarning };
       })(),
+      project: (() => {
+        const enabled = Boolean(this.getSettings().projectMode);
+        if (!this.projectStatus) {
+          void this.refreshProjectStatus().then(() => this.schedulePostState());
+          return { enabled, syncedFileCount: 0, syncedFiles: [] };
+        }
+        return { ...this.projectStatus, enabled };
+      })(),
     };
     this.post(state, target);
     this.stateEmitter.fire();
@@ -2179,9 +2336,9 @@ export class AgentController implements vscode.Disposable {
       this.post({ type: 'skillSearchResults', query: trimmed, results: [], errors: [] });
       return;
     }
-    const config = vscode.workspace.getConfiguration('perplexicodeKilo.agent');
+    const registries = this.getSettings().skillRegistries || ['clawhub', 'skills-sh'];
     try {
-      const found = await searchSkills(trimmed, { registries: config.get<Array<'clawhub' | 'skills-sh'>>('skillRegistries', ['clawhub', 'skills-sh']), limit: 12 });
+      const found = await searchSkills(trimmed, { registries, limit: 12 });
       this.post({ type: 'skillSearchResults', query: trimmed, results: found.results, errors: found.errors });
     } catch (error) {
       this.post({ type: 'skillSearchResults', query: trimmed, results: [], errors: [{ registry: 'all', message: (error as Error).message }] });
