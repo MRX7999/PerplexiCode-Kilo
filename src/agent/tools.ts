@@ -10,7 +10,7 @@ import { analyzeShellCommand, commandTouchesProtectedConfig, hasFileOutputRedire
 import { DnsLookupFn, validateSafeFetchUrl } from './ssrf';
 import { isWindows, windowsCompat } from '../core/platform';
 import { windowsDenySegments, windowsElevation } from './winCommandPolicy';
-import { activeShell, createConsoleDecoder, killProcessTree, mergeEnv, shellEnvAdditions, shellSpawnSpec, ShellInfo } from './winShell';
+import { activeShell, createClixmlFilter, createConsoleDecoder, killProcessTree, mergeEnv, shellEnvAdditions, shellSpawnSpec, ShellInfo } from './winShell';
 
 /**
  * Workspace tool implementations. Everything VS Code specific goes through AgentHost so the
@@ -1149,19 +1149,30 @@ export function spawnShellCommand(
 
     const makeDecoder = () => createConsoleDecoder({ oemFallback: compat });
     const decoders = { stdout: makeDecoder(), stderr: makeDecoder() };
-    const emit = (raw: string) => {
-      if (!raw) {
+    let outputClosed = false;
+    const endedWithCr = { stdout: false, stderr: false };
+    const emit = (raw: string, stream: 'stdout' | 'stderr' = 'stdout') => {
+      if (!raw || outputClosed) {
         return;
       }
-      const text = stripAnsi(raw).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      // A CRLF split across two chunks must stay one newline.
+      const joined = endedWithCr[stream] && raw.startsWith('\n') ? raw.slice(1) : raw;
+      endedWithCr[stream] = raw.endsWith('\r');
+      const text = stripAnsi(joined).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      if (!text) {
+        return;
+      }
       output += text;
       if (output.length > 2_000_000) {
         output = output.slice(-1_000_000);
       }
       options.onOutput?.(text);
     };
-    child.stdout?.on('data', (chunk: Buffer) => emit(decoders.stdout.write(chunk)));
-    child.stderr?.on('data', (chunk: Buffer) => emit(decoders.stderr.write(chunk)));
+    child.stdout?.on('data', (chunk: Buffer) => emit(decoders.stdout.write(chunk), 'stdout'));
+    // PowerShell serializes its error stream as CLIXML on a redirected stderr; show readable text.
+    const clixml = shellInfo.kind === 'pwsh' || shellInfo.kind === 'powershell' ? createClixmlFilter() : undefined;
+    const stderrText = (text: string) => (clixml ? clixml.write(text) : text);
+    child.stderr?.on('data', (chunk: Buffer) => emit(stderrText(decoders.stderr.write(chunk)), 'stderr'));
 
     let graceTimer: NodeJS.Timeout | undefined;
     // On Windows a process started in the background (`start`, `Start-Process`, `cmd &`) can inherit
@@ -1170,7 +1181,13 @@ export function spawnShellCommand(
       if (!windows || graceTimer || finished) {
         return;
       }
-      graceTimer = setTimeout(() => finish(exitCode()), WINDOWS_PIPE_GRACE_MS);
+      graceTimer = setTimeout(() => {
+        finish(exitCode());
+        // The pipes are held by a process we could not kill: stop reading them so they cannot keep
+        // the event loop (pcode) alive or call onOutput after the result was returned.
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      }, WINDOWS_PIPE_GRACE_MS);
     };
 
     const timer = options.timeoutMs > 0
@@ -1199,7 +1216,9 @@ export function spawnShellCommand(
         clearTimeout(graceTimer);
       }
       options.signal.removeEventListener('abort', onAbort);
-      emit(decoders.stdout.end() + decoders.stderr.end());
+      emit(decoders.stdout.end(), 'stdout');
+      emit(stderrText(decoders.stderr.end()) + (clixml ? clixml.end() : ''), 'stderr');
+      outputClosed = true;
       resolve({ exitCode, output, timedOut, aborted });
     }
     child.on('error', (error) => {

@@ -32,6 +32,8 @@ import {
   findGitBash,
   findPwsh,
   findWindowsPowerShell,
+  createClixmlFilter,
+  decodeClixml,
   joinCmdLines,
   killProcessTree,
   mergeEnv,
@@ -116,6 +118,9 @@ test('4.5 (shell): shell detection order Git Bash > pwsh 7 > Windows PowerShell 
   assert.equal(detectWindowsShell({ env: FAKE_ENV, exists: existsIn(noGit), preferred: 'bash' }).kind, 'pwsh');
   assert.equal(detectWindowsShell({ env: FAKE_ENV, exists: existsIn(all), preferred: 'C:\\Windows\\System32\\bash.exe' }).kind, 'bash');
   assert.equal(detectWindowsShell({ env: FAKE_ENV, exists: existsIn(all), preferred: 'C:\\Windows\\System32\\bash.exe' }).path, `${GIT}\\bin\\bash.exe`);
+  // An explicit System32 PowerShell path is honoured (only bash.exe there is WSL).
+  const ps51 = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
+  assert.deepEqual(detectWindowsShell({ env: FAKE_ENV, exists: existsIn(all), preferred: ps51 }), { kind: 'powershell', path: ps51, label: 'Windows PowerShell 5.1' });
 });
 
 test('4.5 (shell): activeShell is cmd.exe with compat OFF (4.4) and $SHELL on macOS/Linux', async () => {
@@ -134,27 +139,31 @@ test('4.5 (shell): spawn specs per shell (cmd multi-line, UTF-8 preamble, PowerS
   await onWindows(true, () => {
     const cmd: ShellInfo = { kind: 'cmd', path: 'cmd.exe', label: 'cmd.exe' };
     // cmd /c runs only the first line of its command line: lines are joined, ^ continues a line.
-    assert.equal(joinCmdLines('echo a\r\necho b ^\n  c\n\n'), 'echo a & echo b   c');
+    assert.equal(joinCmdLines('echo a\r\necho b ^\n  c\n\n'), 'echo a&echo b   c');
+    assert.equal(joinCmdLines('  set X=foo  '), '  set X=foo  ');
+    assert.equal(joinCmdLines('set X=foo\necho %X%'), 'set X=foo&echo %X%');
+    assert.equal(joinCmdLines('echo ^^\necho next'), 'echo ^^&echo next');
+    assert.equal(joinCmdLines('echo ^^^\nnext'), 'echo ^^next');
     assert.deepEqual(shellSpawnSpec(cmd, 'echo "a b" && dir', false), { file: 'cmd.exe', args: ['/d', '/s', '/c', '"echo "a b" && dir"'], windowsVerbatimArguments: true });
     // UTF-8: outer cmd switches the code page, inner cmd gets the untouched command via !PCODE_CMD_LINE!.
     assert.deepEqual(shellSpawnSpec(cmd, 'echo 1\necho "a & b" ^& 100%', true), {
       file: 'cmd.exe',
       args: ['/d', '/v:on', '/s', '/c', '"chcp 65001>nul 2>nul & "cmd.exe" /d /s /c !PCODE_CMD_LINE!"'],
       windowsVerbatimArguments: true,
-      env: { PCODE_CMD_LINE: '"echo 1 & echo "a & b" ^& 100%"' },
+      env: { PCODE_CMD_LINE: '"echo 1&echo "a & b" ^& 100%"' },
     });
 
     for (const kind of ['pwsh', 'powershell'] as const) {
       const spec = shellSpawnSpec({ kind, path: `${kind}.exe`, label: kind }, "Write-Output \"it's\" 'ok'\r\nexit 3", true);
       assert.equal(spec.windowsVerbatimArguments, false);
-      assert.deepEqual(spec.args.slice(0, 6), ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand']);
-      const script = Buffer.from(spec.args[6], 'base64').toString('utf16le');
+      assert.deepEqual(spec.args.slice(0, 8), ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-OutputFormat', 'Text', '-EncodedCommand']);
+      const script = Buffer.from(spec.args[8], 'base64').toString('utf16le');
       assert.match(script, /\[Console\]::OutputEncoding=\$pcodeUtf8/);
       assert.match(script, /\$ProgressPreference='SilentlyContinue'/);
       assert.ok(script.includes("Write-Output \"it's\" 'ok'\nexit 3\n"));
       assert.ok(!script.includes('\r'));
       assert.match(script, /exit \$LASTEXITCODE/);
-      const plain = Buffer.from(shellSpawnSpec({ kind, path: `${kind}.exe`, label: kind }, 'dir', false).args[6], 'base64').toString('utf16le');
+      const plain = Buffer.from(shellSpawnSpec({ kind, path: `${kind}.exe`, label: kind }, 'dir', false).args[8], 'base64').toString('utf16le');
       assert.ok(!plain.includes('OutputEncoding'));
     }
 
@@ -198,6 +207,50 @@ test('4.5 (shell): Windows PowerShell 5.1 does not inherit PowerShell 7 PSModule
   }
 });
 
+const SAMPLE_CLIXML = '#< CLIXML\r\n<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><Obj S="progress" RefId="0"><TN RefId="0"><T>System.Management.Automation.PSCustomObject</T></TN><MS><I64 N="SourceId">1</I64><PR N="Record"><AV>Preparing modules for first use.</AV></PR></MS></Obj><S S="Error">Read-Host : Windows PowerShell is in NonInteractive mode. Read &amp; Prompt &lt;x&gt;_x000D__x000A_</S><S S="Error">At line:2 char:1_x000D__x000A_</S><S S="Warning">careful_x000D__x000A_</S></Objs>';
+const SAMPLE_TEXT = 'Read-Host : Windows PowerShell is in NonInteractive mode. Read & Prompt <x>\nAt line:2 char:1\nWARNING: careful\n';
+
+test('4.5 (shell): PowerShell CLIXML stderr is decoded to readable text (whole, split and mixed)', async () => {
+  assert.equal(decodeClixml(SAMPLE_CLIXML), SAMPLE_TEXT);
+  const whole = createClixmlFilter();
+  assert.equal(whole.write(`plain before\n${SAMPLE_CLIXML}\nplain after\n`) + whole.end(), `plain before\n${SAMPLE_TEXT}plain after\n`);
+  for (const size of [1, 3, 7, 50]) {
+    const filter = createClixmlFilter();
+    let out = '';
+    const input = `x${SAMPLE_CLIXML}`;
+    for (let i = 0; i < input.length; i += size) out += filter.write(input.slice(i, i + size));
+    out += filter.end();
+    assert.equal(out, `x${SAMPLE_TEXT}`, `chunk size ${size}`);
+  }
+  const plain = createClixmlFilter();
+  assert.equal(plain.write('a < b #1') + plain.write(' ok\n') + plain.end(), 'a < b #1 ok\n');
+
+  await onWindows(true, async () => {
+    for (const kind of ['pwsh', 'powershell', 'bash'] as const) {
+      const result = await spawnShellCommand('Read-Host', 'C:\\proj', {
+        signal: new AbortController().signal,
+        timeoutMs: 0,
+        shell: { kind, path: `${kind}.exe`, label: kind },
+        spawn: () => {
+          const child = new FakeChild();
+          setImmediate(() => {
+            const bytes = Buffer.from(SAMPLE_CLIXML, 'utf8');
+            child.stderr.write(bytes.subarray(0, 40));
+            child.stderr.write(bytes.subarray(40));
+            child.emit('close', 1);
+          });
+          return child as never;
+        },
+      });
+      if (kind === 'bash') {
+        assert.match(result.output, /CLIXML/);
+      } else {
+        assert.equal(result.output, SAMPLE_TEXT);
+      }
+    }
+  });
+});
+
 test('4.5 (shell): killProcessTree uses taskkill /T /F on Windows', async () => {
   await onWindows(true, () => {
     const calls: string[][] = [];
@@ -222,7 +275,11 @@ test('4.5 (shell): console decoding keeps split UTF-8 characters and decodes OEM
   assert.equal(codePageToEncoding(866), 'ibm866');
   const oem = createConsoleDecoder({ oemFallback: true, encoding: 'ibm866' });
   assert.equal(oem.write(cp866) + oem.end(), 'Привет\r\n');
+  // TextDecoder has no ibm437/ibm850: built-in tables (cp437 0x82 = é, 0x9C = £).
+  assert.equal(decodeConsoleOutput(Buffer.from([0x82, 0x9c]), 'ibm437').length, 2);
   await onWindows(true, () => {
+    assert.equal(decodeConsoleOutput(Buffer.from([0x43, 0x61, 0x66, 0x82, 0x20, 0x9c]), 'ibm437'), 'Café £');
+    assert.equal(decodeConsoleOutput(Buffer.from([0x82, 0x9d, 0xe1]), 'ibm850'), 'éØß');
     assert.equal(decodeConsoleOutput(cp866, 'ibm866'), 'Привет\r\n');
     assert.equal(decodeConsoleOutput(utf8, 'ibm866'), 'Привет, мир ✓');
   });
@@ -243,7 +300,8 @@ test('4.5 (shell): spawnShellCommand on Windows passes shell, args, env and stdi
         setImmediate(() => {
           const bytes = Buffer.from('привет\r\n', 'utf8');
           child.stdout.write(bytes.subarray(0, 3));
-          child.stdout.write(bytes.subarray(3));
+          child.stdout.write(bytes.subarray(3, bytes.length - 1)); // ends with \r
+          child.stdout.write(bytes.subarray(bytes.length - 1)); // \n alone
           child.emit('exit', 0);
           child.emit('close', 0);
         });
@@ -285,16 +343,19 @@ test('4.5 (shell): spawnShellCommand on Windows passes shell, args, env and stdi
 test('4.5 (shell): timeout kills the tree and returns even if a background process keeps the pipes open', async () => {
   await onWindows(true, async () => {
     let killed = 0;
+    const leftover = new FakeChild();
     const started = Date.now();
     const result = await spawnShellCommand('start server', 'C:\\proj', {
       signal: new AbortController().signal,
       timeoutMs: 50,
       shell: { kind: 'cmd', path: 'cmd.exe', label: 'cmd.exe' },
       killTree: () => { killed += 1; },
-      spawn: () => new FakeChild() as never, // never emits close
+      spawn: () => leftover as never, // never emits close
     });
     assert.equal(killed, 1);
     assert.equal(result.timedOut, true);
+    assert.equal(leftover.stdout.destroyed, true);
+    assert.equal(leftover.stderr.destroyed, true);
     assert.ok(Date.now() - started < 10_000);
   });
 });
@@ -390,7 +451,9 @@ test('4.5 (shell): real Windows shells run quoting, Cyrillic, exit codes and mul
     { name: 'multi', command: 'Write-Output one\nWrite-Output two', verify: (r) => /one[\s\S]*two/.test(r.output) },
     { name: 'env', command: `$env:PCODE_T = 'ok'; Write-Output "v=$env:PCODE_T"`, verify: (r) => /v=ok/.test(r.output) },
     { name: 'module', command: 'Set-Content -Path h.txt -Value x; Write-Output (Get-FileHash -Path h.txt).Hash.Length', verify: (r) => /\b64\b/.test(r.output) },
-    { name: 'no-stdin', command: 'Read-Host "name"', verify: (r) => r.exitCode !== 0 && !r.timedOut },
+    { name: 'no-stdin', command: 'Read-Host "name"', verify: (r) => r.exitCode !== 0 && !r.timedOut && /NonInteractive/i.test(r.output) && !/CLIXML|_x000D_|<Objs/.test(r.output) },
+    { name: 'write-error', command: 'Write-Error boom; exit 1', verify: (r) => r.exitCode === 1 && /boom/.test(r.output) && !/CLIXML|_x000D_|<Objs/.test(r.output) },
+    { name: 'progress', command: 'Set-Content -Path z.txt -Value x; Compress-Archive -Path z.txt -DestinationPath z.zip -Force; Write-Output zipped', verify: (r) => r.exitCode === 0 && /zipped/.test(r.output) && !/CLIXML|<Objs/.test(r.output) },
     { name: 'native-cyrillic', command: `node -e "console.log('Привет')"`, verify: (r) => /Привет/.test(r.output) },
   ];
   const checks: Record<ShellInfo['kind'], Check[]> = {
