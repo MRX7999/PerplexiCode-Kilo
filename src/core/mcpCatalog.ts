@@ -1,7 +1,8 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { loadMcpServers, saveMcpServerConfig } from './mcp';
+import { loadMcpServers, mcpProjectEntry, saveMcpServerConfig } from './mcp';
+import { isWindows } from './platform';
 
 export type McpCatalogConfig = Parameters<typeof saveMcpServerConfig>[2];
 export type McpCatalogScope = 'project' | 'user' | 'local';
@@ -375,7 +376,8 @@ export function buildMcpCatalogConfig(id: string, values: Record<string, string>
     const value = supplied ? values[input.key] : (input.default || '').replace(/\{cwd\}/g, () => workspace);
     if (input.required && !value.trim()) throw new Error(`Required MCP catalog input '${input.key}' is missing.`);
     // The MCP loader expands ${...}; never let a non-secret input introduce it.
-    if (value.includes('\0') || value.includes('${') || value.includes('{input:')) {
+    const windowsExpression = isWindows() && /%[A-Za-z_][A-Za-z0-9_]*%|^~(?:[\\/]|$)/.test(value);
+    if (windowsExpression || value.includes('\0') || value.includes('${') || value.includes('{input:')) {
       throw new Error(`MCP catalog input '${input.key}' must be literal text without environment/template expressions.`);
     }
     resolved[input.key] = value;
@@ -413,7 +415,7 @@ function existingDefinition(cwd: string, home: string, id: string): string | und
   for (const file of files) {
     let raw: Record<string, unknown>;
     try {
-      raw = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>;
+      raw = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) as Record<string, unknown>;
     } catch {
       continue;
     }
@@ -421,7 +423,7 @@ function existingDefinition(cwd: string, home: string, id: string): string | und
     if (hasName(raw.mcpServers)) return file;
     if (file === claudeFile) {
       const projects = raw.projects as Record<string, { mcpServers?: unknown }> | undefined;
-      if (projects && hasName(projects[cwd]?.mcpServers)) return file;
+      if (hasName(mcpProjectEntry(projects, cwd)?.mcpServers)) return file;
     } else if (/^(?:\.mcp(?:\.local)?|mcp)\.json$/i.test(path.basename(file)) && hasName(raw)) {
       return file;
     }
@@ -433,7 +435,7 @@ function validateInstallTarget(file: string): void {
   if (!fs.existsSync(file)) return;
   let raw: unknown;
   try {
-    raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    raw = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
   } catch {
     throw new Error(`Refusing to replace unreadable or invalid MCP JSON at ${file}. Repair it first.`);
   }

@@ -5,10 +5,12 @@ import * as http from 'http';
 import * as https from 'https';
 import * as os from 'os';
 import * as path from 'path';
+import { fileURLToPath } from 'url';
 import * as zlib from 'zlib';
 import { DnsLookupFn, validateSafeFetchUrl } from '../agent/ssrf';
 import { parseFrontmatter } from './agents';
 import { LibraryPaths, LibraryScope, normalizeName } from './library';
+import { isWindows } from './platform';
 
 /**
  * 4.1 Auto Skill: find and install Agent Skills (SKILL.md folders) from public sources, the way
@@ -110,10 +112,13 @@ export function parseSkillSource(input: string, cwd?: string, home = os.homedir(
     return { kind: 'url', url: raw, spec: raw };
   }
   if (/^(?:file:|\.{1,2}[\\/]|[\\/]|~[\\/]|[A-Za-z]:[\\/])/.test(raw) || raw === '.' || raw === '..') {
-    let local = raw.replace(/^file:(\/\/)?/i, '');
-    if (local.startsWith('~')) local = path.join(home, local.slice(1));
-    const resolved = path.resolve(cwd || process.cwd(), local);
-    const folder = /SKILL\.md$/i.test(resolved) ? path.dirname(resolved) : resolved;
+    const paths = isWindows() ? path.win32 : path;
+    let local = isWindows() && /^file:\/\//i.test(raw)
+      ? fileURLToPath(raw, { windows: true })
+      : raw.replace(/^file:(\/\/)?/i, '');
+    if (local.startsWith('~')) local = paths.join(home, local.slice(1));
+    const resolved = paths.resolve(cwd || process.cwd(), local);
+    const folder = /^SKILL\.md$/i.test(paths.basename(resolved)) ? paths.dirname(resolved) : resolved;
     return { kind: 'local', localPath: folder, spec: folder };
   }
   throw new Error(`Unknown skill source "${raw}". Use clawhub:owner/slug, skills-sh:owner/repo/slug, git:owner/repo[/path][@ref], an https://…/SKILL.md URL or a local folder. Search first with "skills search <query>".`);
@@ -246,12 +251,18 @@ export interface SkillFile {
 
 const LIMITS = { maxFiles: 200, maxTotalBytes: 8 * 1024 * 1024, maxFileBytes: 2 * 1024 * 1024 };
 
+function invalidWindowsComponent(part: string): boolean {
+  return /[<>:"|?*\x00-\x1f]|[. ]$/.test(part)
+    || /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]) *(?:\.|$)/i.test(part);
+}
+
 /** Normalizes an archive/repo path; returns undefined for anything that could escape the folder. */
 export function safeRelativePath(value: string): string | undefined {
   const normalized = value.replace(/\\/g, '/');
   if (normalized.startsWith('/') || /^[A-Za-z]:/.test(normalized) || normalized.includes('\0')) return undefined;
   const parts = normalized.split('/').filter((part) => part && part !== '.');
   if (parts.length === 0 || parts.some((part) => part === '..')) return undefined;
+  if (isWindows() && parts.some(invalidWindowsComponent)) return undefined;
   return parts.join('/');
 }
 
@@ -277,7 +288,7 @@ export function readZip(buffer: Buffer): SkillFile[] {
     const localOffset = buffer.readUInt32LE(offset + 42);
     const name = buffer.subarray(offset + 46, offset + 46 + nameLength).toString('utf8');
     offset += 46 + nameLength + extraLength + commentLength;
-    if (name.endsWith('/')) continue;
+    if (name.endsWith('/') || (isWindows() && name.endsWith('\\'))) continue;
     const rel = safeRelativePath(name);
     if (!rel) throw new Error(`Archive entry "${name}" points outside the skill folder.`);
     if (size > LIMITS.maxFileBytes) continue;
@@ -799,7 +810,7 @@ export function skillLockPath(scope: LibraryScope, paths: LibraryPaths): string 
 
 export function readSkillLock(scope: LibraryScope, paths: LibraryPaths): SkillLockFile {
   try {
-    const data = JSON.parse(fs.readFileSync(skillLockPath(scope, paths), 'utf8')) as SkillLockFile;
+    const data = JSON.parse(fs.readFileSync(skillLockPath(scope, paths), 'utf8').replace(/^\uFEFF/, '')) as SkillLockFile;
     if (data && typeof data.skills === 'object') return { version: 1, skills: data.skills };
   } catch {
     // No lock yet.
@@ -836,7 +847,9 @@ export interface InstalledSkill {
 
 export function installResolvedSkill(skill: ResolvedSkill, options: InstallSkillOptions): InstalledSkill {
   const name = options.as ? normalizeName(options.as) : skill.name;
-  if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(name)) throw new Error(`Invalid skill name "${options.as || skill.name}".`);
+  if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(name) || (isWindows() && invalidWindowsComponent(name))) {
+    throw new Error(`Invalid skill name "${options.as || skill.name}".`);
+  }
   const scan = options.scan || scanSkill(skill.files);
   if (scan.verdict === 'blocked' && !options.allowRisky) {
     throw Object.assign(new Error(`Skill "${name}" was not installed: the scan found high-risk patterns.\n${formatScanReport(scan, skill.registryWarnings)}`), { code: 'ESKILLBLOCKED', scan });
@@ -856,8 +869,25 @@ export function installResolvedSkill(skill: ResolvedSkill, options: InstallSkill
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, file.content, { mode: 0o644 });
     }
-    if (exists) fs.rmSync(dir, { recursive: true, force: true });
-    fs.renameSync(staging, dir);
+    if (exists && isWindows()) {
+      // A file lock can prevent the rename. Keep the previous install intact until commit.
+      const backup = staging + '.previous';
+      fs.renameSync(dir, backup);
+      try {
+        fs.renameSync(staging, dir);
+      } catch (error) {
+        fs.renameSync(backup, dir);
+        throw error;
+      }
+      try {
+        fs.rmSync(backup, { recursive: true, force: true, maxRetries: 3 });
+      } catch {
+        // Locked backup: keep it rather than skipping the new install's lock entry.
+      }
+    } else {
+      if (exists) fs.rmSync(dir, { recursive: true, force: true });
+      fs.renameSync(staging, dir);
+    }
   } catch (error) {
     fs.rmSync(staging, { recursive: true, force: true });
     throw error;
