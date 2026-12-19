@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import * as cp from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -135,7 +136,13 @@ test('4.5 (shell): spawn specs per shell (cmd multi-line, UTF-8 preamble, PowerS
     // cmd /c runs only the first line of its command line: lines are joined, ^ continues a line.
     assert.equal(joinCmdLines('echo a\r\necho b ^\n  c\n\n'), 'echo a & echo b   c');
     assert.deepEqual(shellSpawnSpec(cmd, 'echo "a b" && dir', false), { file: 'cmd.exe', args: ['/d', '/s', '/c', '"echo "a b" && dir"'], windowsVerbatimArguments: true });
-    assert.deepEqual(shellSpawnSpec(cmd, 'echo 1\necho 2', true).args, ['/d', '/s', '/c', '"chcp 65001>nul & echo 1 & echo 2"']);
+    // UTF-8: outer cmd switches the code page, inner cmd gets the untouched command via !PCODE_CMD_LINE!.
+    assert.deepEqual(shellSpawnSpec(cmd, 'echo 1\necho "a & b" ^& 100%', true), {
+      file: 'cmd.exe',
+      args: ['/d', '/v:on', '/s', '/c', '"chcp 65001>nul 2>nul & "cmd.exe" /d /s /c !PCODE_CMD_LINE!"'],
+      windowsVerbatimArguments: true,
+      env: { PCODE_CMD_LINE: '"echo 1 & echo "a & b" ^& 100%"' },
+    });
 
     for (const kind of ['pwsh', 'powershell'] as const) {
       const spec = shellSpawnSpec({ kind, path: `${kind}.exe`, label: kind }, "Write-Output \"it's\" 'ok'\r\nexit 3", true);
@@ -365,6 +372,7 @@ test('4.5 (shell): system prompt states the active Windows shell and its syntax 
 
 // Real Windows only (GitHub Actions windows-latest has Git Bash, pwsh 7, Windows PowerShell and cmd):
 // quoting, Cyrillic output, exit codes and multi-line commands through every shell that is installed.
+// Every shell and check runs even when one fails; diagnostics (raw bytes, code page) are printed for all.
 test('4.5 (shell): real Windows shells run quoting, Cyrillic, exit codes and multi-line commands', { skip: process.platform !== 'win32' }, async () => {
   const shells: ShellInfo[] = [];
   const bash = findGitBash();
@@ -375,39 +383,65 @@ test('4.5 (shell): real Windows shells run quoting, Cyrillic, exit codes and mul
   if (ps) shells.push({ kind: 'powershell', path: ps, label: 'powershell' });
   shells.push({ kind: 'cmd', path: process.env.COMSPEC || 'cmd.exe', label: 'cmd.exe' });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcode shell Тест-'));
-  const scripts: Record<ShellInfo['kind'], { echo: string; fail: string; multi: string; env: string }> = {
-    bash: { echo: `echo "Привет мир" 'single'`, fail: 'echo before; exit 3', multi: 'echo one\necho two', env: 'export PCODE_T=ok && echo "v=$PCODE_T"' },
-    pwsh: { echo: `Write-Output "Привет мир" 'single'`, fail: 'Write-Output before; exit 3', multi: 'Write-Output one\nWrite-Output two', env: `$env:PCODE_T = 'ok'; Write-Output "v=$env:PCODE_T"` },
-    powershell: { echo: `Write-Output "Привет мир" 'single'`, fail: 'Write-Output before; exit 3', multi: 'Write-Output one\nWrite-Output two', env: `$env:PCODE_T = 'ok'; Write-Output "v=$env:PCODE_T"` },
-    cmd: { echo: 'echo Привет мир single', fail: 'echo before & exit /b 3', multi: 'echo one\necho two', env: 'set PCODE_T=ok&& call echo v=%PCODE_T%' },
+  type Check = { name: string; command: string; verify: (r: { exitCode: number | null; output: string; timedOut: boolean }) => boolean };
+  const ps1 = (): Check[] => [
+    { name: 'echo', command: `Write-Output "Привет мир" 'single'`, verify: (r) => r.exitCode === 0 && /Привет мир/.test(r.output) && /single/.test(r.output) },
+    { name: 'exit', command: 'Write-Output before; exit 3', verify: (r) => r.exitCode === 3 && /before/.test(r.output) },
+    { name: 'multi', command: 'Write-Output one\nWrite-Output two', verify: (r) => /one[\s\S]*two/.test(r.output) },
+    { name: 'env', command: `$env:PCODE_T = 'ok'; Write-Output "v=$env:PCODE_T"`, verify: (r) => /v=ok/.test(r.output) },
+    { name: 'module', command: 'Set-Content -Path h.txt -Value x; Write-Output (Get-FileHash -Path h.txt).Hash.Length', verify: (r) => /\b64\b/.test(r.output) },
+    { name: 'no-stdin', command: 'Read-Host "name"', verify: (r) => r.exitCode !== 0 && !r.timedOut },
+    { name: 'native-cyrillic', command: `node -e "console.log('Привет')"`, verify: (r) => /Привет/.test(r.output) },
+  ];
+  const checks: Record<ShellInfo['kind'], Check[]> = {
+    bash: [
+      { name: 'echo', command: `echo "Привет мир" 'single'`, verify: (r) => r.exitCode === 0 && /Привет мир/.test(r.output) && /single/.test(r.output) },
+      { name: 'exit', command: 'echo before; exit 3', verify: (r) => r.exitCode === 3 && /before/.test(r.output) },
+      { name: 'multi', command: 'echo one\necho two', verify: (r) => /one[\s\S]*two/.test(r.output) },
+      { name: 'env', command: 'export PCODE_T=ok && echo "v=$PCODE_T"', verify: (r) => /v=ok/.test(r.output) },
+      { name: 'native-cyrillic', command: `node -e "console.log('Привет')"`, verify: (r) => /Привет/.test(r.output) },
+    ],
+    pwsh: ps1(),
+    powershell: ps1(),
+    cmd: [
+      { name: 'echo', command: 'echo Привет мир single', verify: (r) => r.exitCode === 0 && /Привет мир/.test(r.output) && /single/.test(r.output) },
+      { name: 'exit', command: 'echo before & exit /b 3', verify: (r) => r.exitCode === 3 && /before/.test(r.output) },
+      { name: 'multi', command: 'echo one\necho two', verify: (r) => /one[\s\S]*two/.test(r.output) },
+      { name: 'env', command: 'set PCODE_T=ok&& call echo v=%PCODE_T%', verify: (r) => /v=ok/.test(r.output) },
+      { name: 'quotes-amp', command: 'echo "a & b" && echo 100%% ^& done', verify: (r) => r.exitCode === 0 && /"a & b"/.test(r.output) && /& done/.test(r.output) },
+      { name: 'codepage', command: 'chcp', verify: (r) => /65001/.test(r.output) },
+      { name: 'native-cyrillic', command: `node -e "console.log('Привет')"`, verify: (r) => /Привет/.test(r.output) },
+    ],
   };
+  const failures: string[] = [];
   try {
     for (const shell of shells) {
       await onWindows(true, async () => {
-        const run = (command: string) => spawnShellCommand(command, dir, { signal: new AbortController().signal, timeoutMs: 60_000, shell });
-        const echo = await run(scripts[shell.kind].echo);
-        assert.equal(echo.exitCode, 0, `${shell.kind}: ${echo.output}`);
-        assert.match(echo.output, /Привет мир/, `${shell.kind}: ${JSON.stringify(echo.output)}`);
-        assert.match(echo.output, /single/);
-        const fail = await run(scripts[shell.kind].fail);
-        assert.equal(fail.exitCode, 3, `${shell.kind}: ${fail.output}`);
-        assert.match(fail.output, /before/);
-        const multi = await run(scripts[shell.kind].multi);
-        assert.match(multi.output, /one[\s\S]*two/, `${shell.kind}: ${multi.output}`);
-        const env = await run(scripts[shell.kind].env);
-        assert.match(env.output, /v=ok/, `${shell.kind}: ${env.output}`);
-        // No stdin: a prompt fails fast instead of waiting for the timeout.
-        if (shell.kind === 'pwsh' || shell.kind === 'powershell') {
-          // Module cmdlets autoload even when the parent was started from pwsh 7 (PSModulePath).
-          const hash = await run("Set-Content -Path h.txt -Value x; Write-Output (Get-FileHash -Path h.txt).Hash.Length");
-          assert.match(hash.output, /\b64\b/, `${shell.kind}: ${hash.output}`);
-          const read = await run('Read-Host "name"');
-          assert.notEqual(read.exitCode, 0);
-          assert.equal(read.timedOut, false);
+        for (const check of checks[shell.kind]) {
+          let raw = Buffer.alloc(0);
+          const result = await spawnShellCommand(check.command, dir, {
+            signal: new AbortController().signal,
+            timeoutMs: 60_000,
+            shell,
+            spawn: (file, args, options) => {
+              const child = cp.spawn(file, args, options);
+              child.stdout?.on('data', (chunk: Buffer) => { raw = Buffer.concat([raw, chunk]); });
+              child.stderr?.on('data', (chunk: Buffer) => { raw = Buffer.concat([raw, chunk]); });
+              return child;
+            },
+          });
+          const ok = check.verify(result);
+          const line = `[win-shell] ${ok ? 'ok  ' : 'FAIL'} ${shell.kind}/${check.name} exit=${result.exitCode} timedOut=${result.timedOut} output=${JSON.stringify(result.output.slice(0, 300))} hex=${raw.subarray(0, 80).toString('hex')}`;
+          console.log(line);
+          if (!ok) failures.push(line);
         }
       });
     }
+    // Code page diagnostics: console code page of a plain (4.4-style) cmd and the OEM/ANSI defaults.
+    const plain = cp.spawnSync(process.env.COMSPEC || 'cmd.exe', ['/d', '/c', 'chcp'], { windowsHide: true, encoding: 'latin1' });
+    console.log(`[win-shell] plain cmd chcp: ${JSON.stringify(plain.stdout)} ${JSON.stringify(plain.stderr)}`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+  assert.deepEqual(failures, []);
 });

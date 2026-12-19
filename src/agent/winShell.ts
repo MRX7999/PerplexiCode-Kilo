@@ -240,7 +240,12 @@ export interface ShellSpawnSpec {
   file: string;
   args: string[];
   windowsVerbatimArguments: boolean;
+  /** Extra environment the spec needs (cmd UTF-8 two-stage launch). */
+  env?: Record<string, string>;
 }
+
+/** Environment variable that carries the user command into the inner cmd.exe (UTF-8 launch). */
+export const CMD_LINE_ENV = 'PCODE_CMD_LINE';
 
 /**
  * Joins a multi-line command for cmd.exe. `cmd /c` executes only the first line of its command line,
@@ -277,7 +282,21 @@ export function shellSpawnSpec(shell: ShellInfo, command: string, utf8 = windows
     case 'cmd': {
       // /s strips the outer quotes and keeps the rest verbatim (embedded quotes survive).
       const body = joinCmdLines(command);
-      return { file: shell.path, args: ['/d', '/s', '/c', `"${utf8 ? `chcp 65001>nul & ${body}` : body}"`], windowsVerbatimArguments: true };
+      if (!utf8) {
+        return { file: shell.path, args: ['/d', '/s', '/c', `"${body}"`], windowsVerbatimArguments: true };
+      }
+      // cmd.exe caches the console code page when it starts, so `chcp 65001 & echo Привет` in one
+      // cmd still writes the echo in the OEM code page ('?' for characters it lacks; verified on
+      // windows-latest). Two stages: the outer cmd switches the console to UTF-8, then starts an inner
+      // cmd that runs the command. The command travels in an env var expanded with delayed expansion
+      // (!VAR!), which happens after the outer cmd has parsed its line, so the outer cmd never
+      // interprets the command's & | > ^ % or quotes; the inner cmd sees exactly the 4.4 command line.
+      return {
+        file: shell.path,
+        args: ['/d', '/v:on', '/s', '/c', `"chcp 65001>nul 2>nul & "${shell.path}" /d /s /c !${CMD_LINE_ENV}!"`],
+        windowsVerbatimArguments: true,
+        env: { [CMD_LINE_ENV]: `"${body}"` },
+      };
     }
     case 'pwsh':
     case 'powershell': {
