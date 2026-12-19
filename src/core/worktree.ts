@@ -349,6 +349,16 @@ export async function removeIsolatedWorktree(
 }
 
 /**
+ * resolveWorkspacePath resolves with path.win32 whenever isWindows(). On a POSIX host with the platform
+ * switched to win32 (tests) that yields rooted '\\tmp\\x' strings that native fs/path calls treat as
+ * relative; map them back to the native spelling. No-op on real Windows and on POSIX.
+ */
+function resolveConfinedPath(base: string, candidate: string): string {
+  const resolved = resolveWorkspacePath(base, candidate);
+  return path.isAbsolute(resolved) ? resolved : resolved.replace(/\\/g, '/');
+}
+
+/**
  * F16: Enforces strict confinement of file paths inside `worktreeRoot`, including symlink traversal
  * (both existing symlinks and intermediate symlinked directories, as well as dangling symlinks
  * whose link target points outside `worktreeRoot`).
@@ -359,9 +369,9 @@ export function enforceWorktreePathIsolation(
 ): { ok: boolean; resolvedPath: string; reason?: string } {
   const wtReal = safeRealpath(worktreeRoot);
   const wtLex = path.resolve(worktreeRoot);
-  const lexResolved = resolveWorkspacePath(wtReal, candidatePath || '.');
+  const lexResolved = resolveConfinedPath(wtReal, candidatePath || '.');
 
-  if (!isInsideWorkspace(wtReal, lexResolved) && !isInsideWorkspace(wtLex, resolveWorkspacePath(wtLex, candidatePath || '.'))) {
+  if (!isInsideWorkspace(wtReal, lexResolved) && !isInsideWorkspace(wtLex, resolveConfinedPath(wtLex, candidatePath || '.'))) {
     return {
       ok: false,
       resolvedPath: lexResolved,

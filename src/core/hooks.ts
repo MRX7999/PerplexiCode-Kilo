@@ -1,10 +1,11 @@
 import * as cp from 'child_process';
+import * as fs from 'fs';
 import * as path from 'path';
 import { resolveWorkspacePath } from '../agent/tools';
-import { decodeConsoleOutput, findGitBash, getEnvValue, killProcessTree, mergeEnv, shellEnvAdditions, shellSpawnSpec, ShellInfo } from '../agent/winShell';
+import { decodeConsoleOutput, findGitBash, getEnvValue, killProcessTree, mergeEnv, shellEnvAdditions, ShellInfo } from '../agent/winShell';
 import { isWindows, windowsCompat } from './platform';
 import { HookEvent, HookMatcher } from './settings';
-import { normalizeHookPath } from './winCore';
+import { bashifyWindowsPaths, normalizeHookPath } from './winCore';
 import { CLAUDE_TOOL_NAMES, claudeToolName, GateToolCall, PermissionDecision, PermissionMode } from './types';
 
 /**
@@ -65,6 +66,16 @@ export interface HookSpawnSpec {
   hint?: string;
 }
 
+/**
+ * 4.4 kept appending whole chunks while the collected string was under 1M UTF-16 units. Output is now
+ * collected as bytes (decoded once); 3 bytes per unit is the UTF-8 worst case, so everything 4.4
+ * accepted (for example 600k Cyrillic characters of JSON) still fits.
+ */
+const HOOK_OUTPUT_CAP_BYTES = 3 * 1_000_000;
+
+/** Environment variable that carries the hook command to Git Bash on Windows. */
+export const HOOK_COMMAND_ENV = 'PCODE_HOOK_COMMAND';
+
 export const HOOK_NO_GIT_BASH_HINT = '[pcode] This hook ran in cmd.exe because Git Bash was not found. Claude Code compatible hook commands are sh scripts: install Git for Windows (https://git-scm.com/download/win) or set PCODE_WINDOWS_SHELL to its bash.exe.';
 
 /**
@@ -74,7 +85,16 @@ export const HOOK_NO_GIT_BASH_HINT = '[pcode] This hook ran in cmd.exe because G
  *   Windows otherwise           cmd.exe /d /s /c "command" with verbatim arguments (4.4 shell; the 4.4
  *                               quoting broke every command containing double quotes)
  */
-export function hookSpawnSpec(command: string, env: NodeJS.ProcessEnv, findBash: (env: NodeJS.ProcessEnv) => string | undefined = findGitBash): HookSpawnSpec {
+/** Git Bash for hooks: an explicit PCODE_WINDOWS_SHELL=<path>\\bash.exe wins, else the Git for Windows lookup. */
+export function findHookBash(env: NodeJS.ProcessEnv, exists: (file: string) => boolean = (f) => fs.existsSync(f)): string | undefined {
+  const explicit = (getEnvValue(env, 'PCODE_WINDOWS_SHELL') || '').trim().replace(/^"(.*)"$/, '$1');
+  if (explicit && /^bash(\.exe)?$/i.test(path.win32.basename(explicit)) && path.win32.isAbsolute(explicit) && exists(explicit)) {
+    return explicit;
+  }
+  return findGitBash(env);
+}
+
+export function hookSpawnSpec(command: string, env: NodeJS.ProcessEnv, findBash: (env: NodeJS.ProcessEnv) => string | undefined = findHookBash): HookSpawnSpec {
   if (!isWindows()) {
     return { file: '/bin/sh', args: ['-c', command], windowsVerbatimArguments: false, env };
   }
@@ -83,9 +103,17 @@ export function hookSpawnSpec(command: string, env: NodeJS.ProcessEnv, findBash:
     const bash = findBash(merged);
     if (bash) {
       const shell: ShellInfo = { kind: 'bash', path: bash, label: 'Git Bash (bash)' };
-      // No chcp here: hooks share pcode's console and must not change its code page.
-      const spec = shellSpawnSpec(shell, command, false);
-      return { file: spec.file, args: spec.args, windowsVerbatimArguments: spec.windowsVerbatimArguments, env: mergeEnv(merged, shellEnvAdditions(shell, merged)) };
+      // The command travels in an env var, not in argv: the MSYS runtime re-parses a Windows command
+      // line with its own rules (single quotes quote, backslashes before \ and " are eaten, globbing and
+      // brace expansion), which corrupted hooks like `printf '%s\n' '{"p":"C:\\x"}'`. `eval "$VAR"`
+      // has no characters MSYS rewrites. No chcp: hooks share pcode's console and its code page.
+      const body = bashifyWindowsPaths(command.replace(/\r\n?/g, '\n'));
+      return {
+        file: bash,
+        args: ['-c', `eval "$${HOOK_COMMAND_ENV}"`],
+        windowsVerbatimArguments: false,
+        env: mergeEnv(merged, { ...shellEnvAdditions(shell, merged), [HOOK_COMMAND_ENV]: body }),
+      };
     }
   }
   const comspec = getEnvValue(merged, 'ComSpec') || 'cmd.exe';
@@ -155,10 +183,10 @@ export const defaultHookRunner: HookRunner = (command, input, options) => new Pr
     }
   }, options.timeoutMs);
   child.stdout.on('data', (chunk: Buffer) => {
-    if (outBytes < 1_000_000) { out.push(chunk); outBytes += chunk.length; }
+    if (outBytes < HOOK_OUTPUT_CAP_BYTES) { out.push(chunk); outBytes += chunk.length; }
   });
   child.stderr.on('data', (chunk: Buffer) => {
-    if (errBytes < 1_000_000) { err.push(chunk); errBytes += chunk.length; }
+    if (errBytes < HOOK_OUTPUT_CAP_BYTES) { err.push(chunk); errBytes += chunk.length; }
   });
   child.on('error', (error) => finish(null, error.message));
   child.on('close', (code) => finish(code));

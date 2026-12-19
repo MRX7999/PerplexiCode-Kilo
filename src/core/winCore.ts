@@ -141,7 +141,9 @@ export function isNamedPipePath(p: string): boolean {
  */
 export function resolveIpcPath(socketPath: string): string {
   if (!isWindows()) {
-    return path.resolve(socketPath);
+    // Unchanged from 4.4: a relative endpoint stays relative (a long absolute path can exceed the
+    // 108-byte sockaddr_un limit where the short relative one fits).
+    return socketPath;
   }
   if (isNamedPipePath(socketPath)) {
     return socketPath.replace(/\//g, '\\');
@@ -159,4 +161,61 @@ export function samePath(a: string, b: string): boolean {
   if (!isWindows()) return path.resolve(a) === path.resolve(b);
   const norm = (p: string) => path.win32.resolve(p).replace(/[\\/]+$/, '').toLowerCase();
   return norm(a) === norm(b);
+}
+
+/**
+ * Hook commands run by Git Bash on Windows are bash source, so an unquoted Windows path such as
+ * `C:\Users\me\hooks\guard.sh` (what Claude Code settings and tests write) loses every backslash
+ * (`C:Usersmehooksguard.sh`, exit 127). Rewrites unquoted words that start with a drive path
+ * (`X:\`) or a UNC prefix (`\\server`) to forward slashes, which Git Bash and Windows both accept.
+ * Quoted text, other words and the rest of the command are left byte-for-byte as they are.
+ */
+export function bashifyWindowsPaths(command: string): string {
+  let out = '';
+  let i = 0;
+  let quote: '"' | "'" | undefined;
+  let atWordStart = true;
+  while (i < command.length) {
+    const ch = command[i];
+    if (quote) {
+      out += ch;
+      if (ch === '\\' && quote === '"' && i + 1 < command.length) {
+        out += command[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = undefined;
+      i += 1;
+      continue;
+    }
+    if (atWordStart && (/^[A-Za-z]:\\/.test(command.slice(i, i + 3)) || /^\\\\[^\\\s]/.test(command.slice(i, i + 3)))) {
+      let j = i;
+      let word = '';
+      while (j < command.length && !/[\s;&|()<>"'`]/.test(command[j])) {
+        word += command[j] === '\\' ? '/' : command[j];
+        j += 1;
+      }
+      out += word;
+      i = j;
+      atWordStart = false;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      atWordStart = false;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < command.length) {
+      out += ch + command[i + 1];
+      i += 2;
+      atWordStart = false;
+      continue;
+    }
+    out += ch;
+    atWordStart = /[\s;&|()<>=]/.test(ch);
+    i += 1;
+  }
+  return out;
 }

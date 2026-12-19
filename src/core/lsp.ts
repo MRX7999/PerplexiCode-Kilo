@@ -224,6 +224,8 @@ class StdioLspClient {
   private readonly diagnosticWaiters = new Map<string, Array<() => void>>();
   /** 4.5: lspUriKey(uri) -> the URI we sent, so `file:///c%3A/...` from the server matches `file:///C:/...`. */
   private readonly sentUris = new Map<string, string>();
+  /** lspUriKey -> URI shown to callers (the one we sent, else the first one the server used). */
+  private readonly diagnosticUris = new Map<string, string>();
   private initPromise?: Promise<void>;
   private closed = false;
 
@@ -307,6 +309,7 @@ class StdioLspClient {
     await this.ensureInitialized();
     const uri = pathToFileURL(absPath).toString();
     this.sentUris.set(lspUriKey(uri), uri);
+    this.diagnosticUris.set(lspUriKey(uri), uri);
     const text = await fs.promises.readFile(absPath, 'utf8');
     const ext = normalizeExt(path.extname(absPath));
     const languageId =
@@ -347,22 +350,28 @@ class StdioLspClient {
         // Server uses push publishDiagnostics instead of LSP 3.17 pull
       }
     }
-    if (!this.publishedDiagnostics.has(uri) && settleMs > 0) {
+    // Keyed by lspUriKey: servers may publish file:///c%3A/... before (or instead of) the URI we sent.
+    const key = lspUriKey(uri);
+    if (!this.publishedDiagnostics.has(key) && settleMs > 0) {
       await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, settleMs);
-        const list = this.diagnosticWaiters.get(uri) || [];
+        const list = this.diagnosticWaiters.get(key) || [];
         list.push(() => {
           clearTimeout(timer);
           resolve();
         });
-        this.diagnosticWaiters.set(uri, list);
+        this.diagnosticWaiters.set(key, list);
       });
     }
-    return this.publishedDiagnostics.get(uri) || [];
+    return this.publishedDiagnostics.get(key) || [];
   }
 
   getAllPublishedDiagnostics(): Map<string, LspDiagnosticItem[]> {
-    return new Map(this.publishedDiagnostics);
+    const all = new Map<string, LspDiagnosticItem[]>();
+    for (const [key, items] of this.publishedDiagnostics) {
+      all.set(this.diagnosticUris.get(key) ?? key, items);
+    }
+    return all;
   }
 
   request(method: string, params: unknown): Promise<any> {
@@ -485,12 +494,13 @@ class StdioLspClient {
     if (msg.id === undefined && typeof msg.method === 'string') {
       if (msg.method === 'textDocument/publishDiagnostics' && typeof msg.params?.uri === 'string') {
         const rawUri = msg.params.uri as string;
-        const uri = this.sentUris.get(lspUriKey(rawUri)) ?? rawUri;
+        const key = lspUriKey(rawUri);
+        if (!this.diagnosticUris.has(key)) this.diagnosticUris.set(key, this.sentUris.get(key) ?? rawUri);
         const items = Array.isArray(msg.params.diagnostics) ? (msg.params.diagnostics as LspDiagnosticItem[]) : [];
-        this.publishedDiagnostics.set(uri, items);
-        const waiters = this.diagnosticWaiters.get(uri);
+        this.publishedDiagnostics.set(key, items);
+        const waiters = this.diagnosticWaiters.get(key);
         if (waiters) {
-          this.diagnosticWaiters.delete(uri);
+          this.diagnosticWaiters.delete(key);
           for (const w of waiters) w();
         }
       }
