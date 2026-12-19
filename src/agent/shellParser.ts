@@ -766,10 +766,10 @@ function analyzeSingleSegment(rawSegment: string, depth: number): ShellAnalysis 
   const effectiveWords = words.slice(idx);
   const cmdWord = effectiveWords[0];
 
-  // Restrict convenience aliases to bare developer commands. Never let a
-  // path-qualified executable inherit an allow rule for its basename.
-  if (windowsCompat() && /^(?:git|node|npm|npx|tsc|python3?|pytest|go|cargo)(?:\.(?:exe|cmd|bat))?$/i.test(cmdWord.raw)) {
-    cmdWord.value = cmdWord.raw.toLowerCase().replace(/\.(?:exe|cmd|bat)$/, '');
+  // Only the usual bare developer executables and npm shims are equivalent
+  // for allow rules. A git.cmd, .bat script or explicit path isn't git.exe.
+  if (windowsCompat() && /^(?:(?:git|node|python3?|pytest|go|cargo)(?:\.exe)?|(?:npm|npx|tsc)(?:\.cmd)?)$/i.test(cmdWord.raw)) {
+    cmdWord.value = cmdWord.raw.toLowerCase().replace(/\.(?:exe|cmd)$/, '');
   }
 
   // Dynamic or globbed command word (`$CMD`, `${SHELL}`, `{rm,-rf}`, `/bin/r?`) is never auto-approved.

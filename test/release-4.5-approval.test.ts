@@ -46,10 +46,24 @@ test('4.5: compat normalizes bare dev executables and CRLF, not arbitrary paths'
     assert.equal(check(command).decision, 'allow');
     assert.equal(isCommandAutoApproved(command, [], []), true);
   }
-  assert.notEqual(check(String.raw`C:\other\git.exe status`).decision, 'allow');
-  assert.notEqual(check('GIT.EXE status && unknown.exe').decision, 'allow');
+  assert.deepEqual(check('git status\r\nnpm test'), check('git status\nnpm test'));
+  assert.equal(check('git status\r\ngit push').decision, 'deny');
+  for (const command of [String.raw`C:\other\git.exe status`, 'GIT.EXE status && unknown.exe', 'git status\r\nunknown.exe',
+    'GIT.EXE STATUS', 'git.cmd status', 'git.bat status', 'npm.exe test', 'npm.bat test']) {
+    assert.notEqual(check(command).decision, 'allow', command);
+    assert.equal(isCommandAutoApproved(command, [], []), false, command);
+  }
+  for (const program of ['git', 'node', 'python', 'python3', 'pytest', 'go', 'cargo', 'npm', 'npx', 'tsc']) {
+    const suffix = ['npm', 'npx', 'tsc'].includes(program) ? '.cmd' : '.exe';
+    const config = { ...policy, allow: [`Bash(${program} --version)`] };
+    const baseline = check(`${program} --version`, config);
+    assert.equal(baseline.decision, 'allow');
+    assert.deepEqual(check(`${program.toUpperCase()}${suffix} --version`, config), baseline);
+    assert.notEqual(check(`${program}${suffix} --other`, config).decision, 'allow');
+  }
   setWindowsCompat(false);
   assert.notEqual(check('GIT.EXE status').decision, 'allow');
+  assert.notEqual(check('git status\r\nnpm test').decision, 'allow');
   setPlatformForTests('linux');
   assert.notEqual(check('git.exe push').decision, 'deny');
   assert.equal(pathMatches('src/**', '/repo/SRC/file', '/repo'), false);
@@ -74,6 +88,7 @@ test('4.5: canonical segments preserve path separators for worktree checks', () 
     for (const command of [
       String.raw`cd /d "C:\Мой проект\src"`, String.raw`cd ..\other`,
       String.raw`git -C C:\repo status`, String.raw`pushd "\\server\shared folder\repo"`,
+      String.raw`git -C C:\Users\RUNNER~1\AppData\Local\Temp\pcode-37-git-axIUvu status`,
     ]) {
       const parsed = analyzeShellCommand(command);
       assert.equal(parsed.valid, true, command);
