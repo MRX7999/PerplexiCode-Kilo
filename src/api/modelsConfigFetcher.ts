@@ -11,6 +11,7 @@ import {
   PerplexityModelsConfigSnapshot,
   PerplexitySearchMode,
 } from './types';
+import { cleanupTempBrowserProfile, detectBrowserExecutable } from './winBrowser';
 
 const PERPLEXITY_HOST = 'www.perplexity.ai';
 const USER_AGENT = process.platform === 'darwin'
@@ -160,51 +161,12 @@ export class ModelsConfigFetcher {
       if (browser) {
         await browser.close().catch(() => {});
       }
-      fs.rmSync(userDataDir, { recursive: true, force: true });
+      cleanupTempBrowserProfile(userDataDir);
     }
   }
 
   private _detectBrowserPath(): string | undefined {
-    if (process.platform === 'darwin') {
-      const home = os.homedir();
-      const apps = [
-        'Google Chrome.app/Contents/MacOS/Google Chrome',
-        'Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-        'Brave Browser.app/Contents/MacOS/Brave Browser',
-        'Comet.app/Contents/MacOS/Comet',
-        'Chromium.app/Contents/MacOS/Chromium',
-      ];
-      const macCandidates = apps.flatMap((app) => [
-        path.join('/Applications', app),
-        path.join(home, 'Applications', app),
-      ]);
-      return macCandidates.find((candidate) => fs.existsSync(candidate));
-    }
-
-    if (process.platform === 'linux') {
-      return [
-        '/usr/bin/google-chrome',
-        '/usr/bin/google-chrome-stable',
-        '/usr/bin/chromium',
-        '/usr/bin/chromium-browser',
-        '/usr/bin/microsoft-edge',
-        '/usr/bin/brave-browser',
-      ].find((candidate) => fs.existsSync(candidate));
-    }
-
-    const pf = process.env['ProgramFiles'] || 'C:\\Program Files';
-    const pfx = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
-    const la = process.env['LOCALAPPDATA'] || '';
-    const candidates = [
-      path.join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-      path.join(pfx, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-      path.join(la, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-      path.join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-      path.join(pfx, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-      path.join(la, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-    ];
-
-    return candidates.find((candidate) => fs.existsSync(candidate));
+    return detectBrowserExecutable({ includeMacHomeApps: true }) || undefined;
   }
 
   private _toBrowserCookies(account: AccountSession): Array<{ name: string; value: string; url: string }> {

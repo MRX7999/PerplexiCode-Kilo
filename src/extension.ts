@@ -559,7 +559,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       void vscode.window.showWarningMessage('PerplexiCode: No file is currently open.');
       return;
     }
-    const relative = vscode.workspace.asRelativePath(editor.document.uri, false);
+    const relative = vscode.workspace.asRelativePath(editor.document.uri, false).replace(/\\/g, '/');
     await focusSidebar();
     const mention = /\s/.test(relative) ? `"${relative}" (read it with read_file)` : `@/${relative}`;
     await controller.newTask(await controller.expandMentions(`Analyze and explain the file ${mention}`), [], 'ask');
