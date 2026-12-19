@@ -168,7 +168,7 @@ test('4.5 (shell): spawn specs per shell (cmd multi-line, UTF-8 preamble, PowerS
     }
 
     const bash = shellSpawnSpec({ kind: 'bash', path: `${GIT}\\bin\\bash.exe`, label: 'Git Bash' }, 'ls -la &&\r\necho done', true);
-    assert.deepEqual(bash, { file: `${GIT}\\bin\\bash.exe`, args: ['-c', 'chcp.com 65001 >/dev/null 2>&1; ls -la &&\necho done'], windowsVerbatimArguments: false });
+    assert.deepEqual(bash, { file: `${GIT}\\bin\\bash.exe`, args: ['-c', 'eval "$PCODE_BASH_COMMAND"'], windowsVerbatimArguments: false, env: { PCODE_BASH_COMMAND: 'chcp.com 65001 >/dev/null 2>&1; ls -la &&\necho done' } });
   });
 });
 
@@ -311,7 +311,8 @@ test('4.5 (shell): spawnShellCommand on Windows passes shell, args, env and stdi
     assert.equal(result.output, 'привет\n');
     assert.equal(result.exitCode, 0);
     assert.equal(seen?.file, shell.path);
-    assert.deepEqual(seen?.args, ['-c', 'chcp.com 65001 >/dev/null 2>&1; echo привет']);
+    assert.deepEqual(seen?.args, ['-c', 'eval "$PCODE_BASH_COMMAND"']);
+    assert.equal((seen?.options.env as NodeJS.ProcessEnv).PCODE_BASH_COMMAND, 'chcp.com 65001 >/dev/null 2>&1; echo привет');
     assert.deepEqual(seen?.options.stdio, ['ignore', 'pipe', 'pipe']);
     assert.equal(seen?.options.windowsHide, true);
     assert.equal(seen?.options.detached, false);
@@ -463,6 +464,9 @@ test('4.5 (shell): real Windows shells run quoting, Cyrillic, exit codes and mul
       { name: 'multi', command: 'echo one\necho two', verify: (r) => /one[\s\S]*two/.test(r.output) },
       { name: 'env', command: 'export PCODE_T=ok && echo "v=$PCODE_T"', verify: (r) => /v=ok/.test(r.output) },
       { name: 'native-cyrillic', command: `node -e "console.log('Привет')"`, verify: (r) => /Привет/.test(r.output) },
+      // msys2 argv re-parsing must not touch the command: quotes, backslashes, globs, braces, heredoc.
+      { name: 'msys-argv', command: `printf '%s|' '{"a":"C:\\x"}' "*" '{a,b}' "~"; echo`, verify: (r) => r.output.includes('{"a":"C:\\x"}|*|{a,b}|~|') },
+      { name: 'heredoc', command: "cat <<'EOF'\nline \\ $HOME\nEOF", verify: (r) => r.output.includes('line \\ $HOME') },
     ],
     pwsh: ps1(),
     powershell: ps1(),

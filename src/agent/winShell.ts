@@ -247,6 +247,9 @@ export interface ShellSpawnSpec {
 /** Environment variable that carries the user command into the inner cmd.exe (UTF-8 launch). */
 export const CMD_LINE_ENV = 'PCODE_CMD_LINE';
 
+/** Environment variable that carries the user command into Git Bash (`eval "$PCODE_BASH_COMMAND"`). */
+export const BASH_COMMAND_ENV = 'PCODE_BASH_COMMAND';
+
 /**
  * Joins a multi-line command for cmd.exe. `cmd /c` executes only the first line of its command line,
  * so the rest of a multi-line command was silently dropped. Lines ending in `^` are continuations.
@@ -316,7 +319,10 @@ export function shellSpawnSpec(shell: ShellInfo, command: string, utf8 = windows
       if (isWindows()) {
         // Native Windows programs started from Git Bash still use the OEM code page; switch it to UTF-8.
         const prefix = utf8 ? 'chcp.com 65001 >/dev/null 2>&1; ' : '';
-        return { file: shell.path, args: ['-c', prefix + command], windowsVerbatimArguments: false };
+        // The msys2 runtime re-parses a Windows command line itself (single quotes, \\ and \" unescaping,
+        // globs/braces on quoted args), so `-c <command>` mangles e.g. printf '%s' '{"a":"C:\\x"}'.
+        // The command travels in an env var instead and the argv is a fixed, harmless string.
+        return { file: shell.path, args: ['-c', `eval "$${BASH_COMMAND_ENV}"`], windowsVerbatimArguments: false, env: { [BASH_COMMAND_ENV]: prefix + command } };
       }
       return { file: shell.path, args: ['-l', '-c', command], windowsVerbatimArguments: false };
     }
