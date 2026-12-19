@@ -15,6 +15,8 @@ import { NodeAgentHost } from './nodeHost';
 import { CoreSession, RunResult } from './runner';
 import { defaultSettings, loadSettings } from './settings';
 import type { CoreEvent } from './types';
+import { isNamedPipePath, resolveIpcPath } from './winCore';
+import { isWindows } from './platform';
 
 const WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
@@ -431,6 +433,8 @@ export interface RemoteCoreServerOptions {
 export interface RemoteCoreServerHandle {
   readonly cwd: string;
   readonly socketPath?: string;
+  /** 4.5: The address actually listened on (`socketPath`, or the Windows named pipe it maps to). */
+  readonly ipcPath?: string;
   readonly wsUrl?: string;
   readonly port?: number;
   /** Inspects every raw JSON payload received by the daemon (for security / zero-cookie auditing in tests). */
@@ -687,10 +691,14 @@ export async function startRemoteCoreServer(options: RemoteCoreServerOptions): P
   let boundPort: number | undefined;
   const bindHost = options.host || '127.0.0.1';
 
-  if (options.socketPath) {
-    const sockPath = path.resolve(options.socketPath);
-    fs.mkdirSync(path.dirname(sockPath), { recursive: true, mode: 0o700 });
-    if (fs.existsSync(sockPath)) {
+  // 4.5: Node on Windows can only listen on named pipes; resolveIpcPath maps a file path to a pipe
+  // (compat layer) or fails with a clear message instead of `listen EACCES`.
+  const ipcPath = options.socketPath ? (isWindows() ? resolveIpcPath(options.socketPath) : path.resolve(options.socketPath)) : undefined;
+  const ipcIsPipe = ipcPath !== undefined && isWindows() && isNamedPipePath(ipcPath);
+  if (options.socketPath && ipcPath) {
+    const sockPath = ipcPath;
+    if (!ipcIsPipe) fs.mkdirSync(path.dirname(sockPath), { recursive: true, mode: 0o700 });
+    if (!ipcIsPipe && fs.existsSync(sockPath)) {
       const stat = fs.lstatSync(sockPath);
       if (stat.isSocket()) {
         fs.unlinkSync(sockPath);
@@ -738,6 +746,12 @@ export async function startRemoteCoreServer(options: RemoteCoreServerOptions): P
     await new Promise<void>((resolve, reject) => {
       unixServer!.once('error', reject);
       unixServer!.listen(sockPath, () => {
+        // Windows named pipes have no mode bits: the default pipe DACL lets other local users read but
+        // not write, and every connection still has to pass the bearer token handshake.
+        if (ipcIsPipe) {
+          resolve();
+          return;
+        }
         try {
           fs.chmodSync(sockPath, 0o600);
         } catch {
@@ -839,7 +853,8 @@ export async function startRemoteCoreServer(options: RemoteCoreServerOptions): P
 
   return {
     cwd,
-    socketPath: options.socketPath ? path.resolve(options.socketPath) : undefined,
+    socketPath: options.socketPath ? (isWindows() && isNamedPipePath(options.socketPath) ? ipcPath : path.resolve(options.socketPath)) : undefined,
+    ipcPath,
     wsUrl: boundPort !== undefined ? `ws://${bindHost}:${boundPort}` : undefined,
     port: boundPort,
     getWireAuditFrames: () => [...wireAudit],
@@ -853,9 +868,9 @@ export async function startRemoteCoreServer(options: RemoteCoreServerOptions): P
       await lsp.closeAll();
       if (unixServer) {
         await new Promise<void>((resolve) => unixServer!.close(() => resolve()));
-        if (options.socketPath && fs.existsSync(options.socketPath)) {
+        if (ipcPath && !ipcIsPipe && fs.existsSync(ipcPath)) {
           try {
-            fs.unlinkSync(options.socketPath);
+            fs.unlinkSync(ipcPath);
           } catch {
             // ignore
           }
@@ -1037,7 +1052,7 @@ export class RemoteCoreClient {
     }
 
     // Unix domain socket (`unix:///path/to/pcode.sock` or `/path/to/pcode.sock`)
-    const socketPath = endpoint.startsWith('unix://') ? endpoint.slice('unix://'.length) : endpoint;
+    const socketPath = resolveIpcPath(endpoint.startsWith('unix://') ? endpoint.slice('unix://'.length) : endpoint);
     const socket = await new Promise<net.Socket>((resolve, reject) => {
       const s = net.createConnection({ path: socketPath });
       s.once('error', reject);

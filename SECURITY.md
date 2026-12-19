@@ -57,6 +57,13 @@ PerplexiCode Kilo stores authenticated sessions for paid Perplexity accounts and
   - The request limit is extended twice and then the task stops; every refusal and every self-answered question is shown in the chat and written to the session journal.
 - **Residual risk:** an agent that runs arbitrary project commands unattended. Use a clean branch or `--worktree`, a container or VM for untrusted repositories, and add `git push`, deploy and package-publish commands to `deniedCommands`.
 
+### 7. Windows (4.5)
+- **Rule matching.** Deny / ask rules, denied prefixes, the `sudo` check, protected agent / MCP / hook paths and worktree confinement understand Windows spellings (`GIT.EXE`, `cmd /c`, `powershell -Command`, `-EncodedCommand`, `wsl`, drive letters, UNC, `\\?\`, 8.3 short names, alternate data streams, `runas` / `gsudo`). These checks do not depend on `perplexicodeKilo.agent.windowsCompat`.
+- **What the compatibility layer relaxes.** With the layer on, an allow rule written for `git`, `node`, `python`, `python3`, `pytest`, `go`, `cargo`, `npm`, `npx` or `tsc` also matches the `.exe` / `.cmd` and upper-case spelling of that program, and CRLF between commands is read as a line break. Nothing else becomes allowed.
+- **Shell selection.** The shell is taken from fixed install locations and `PATH`, never from the workspace; WSL `bash.exe` is not used. `PCODE_WINDOWS_SHELL` is read from the process environment only.
+- **`pcode serve` named pipe.** Windows named pipes have no file mode. Every connection must still pass the bearer token handshake, but the pipe name is derived from the `--socket` path and is predictable: on a machine shared with untrusted local users, another user could create a pipe with that name before the server starts and receive the token a client sends. On such machines use `--port` on `127.0.0.1` with a token, or start the server before any client.
+- **Not covered by tests.** The Windows checks run on a GitHub Actions `windows-latest` runner. Decrypting cookies from a real browser profile and behaviour inside a desktop IDE on Windows are not part of CI.
+
 ## Reporting a Vulnerability
 
 Please report security vulnerabilities privately via [GitHub Security Advisories](https://github.com/MRX7999/PerplexiCode-Kilo/security/advisories/new) rather than opening a public issue with exploit details. Include reproduction steps, affected version (`pcode --version`), and redacted `pcode doctor --bundle` output if applicable.

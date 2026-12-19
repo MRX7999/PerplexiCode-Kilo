@@ -113,6 +113,48 @@ const suites = [
     prebuild: true,
     options: { external: ['vscode', 'puppeteer-core', 'sql.js'] },
   },
+  {
+    // 4.5 release: experimental Windows compatibility switch (default on, precedence), version and docs alignment, Windows CI job.
+    entry: 'release-4.5.test.ts',
+    outfile: 'release-4.5.test.cjs',
+    options: { external: ['vscode', 'puppeteer-core', 'sql.js'] },
+  },
+  {
+    // 4.5 Windows parity (shell): execute_command shell selection, encoding, process tree, system prompt environment.
+    entry: 'release-4.5-shell.test.ts',
+    outfile: 'release-4.5-shell.test.cjs',
+    options: { external: ['vscode', 'puppeteer-core', 'sql.js'] },
+  },
+  {
+    // 4.5 Windows parity (approval): command parsing and permission rules for cmd / PowerShell.
+    entry: 'release-4.5-approval.test.ts',
+    outfile: 'release-4.5-approval.test.cjs',
+    options: { external: ['vscode', 'puppeteer-core', 'sql.js'] },
+  },
+  {
+    // 4.5 Windows parity (files): paths, CRLF/BOM-safe edits, repo map, project sync, task store.
+    entry: 'release-4.5-files.test.ts',
+    outfile: 'release-4.5-files.test.cjs',
+    options: { external: ['vscode', 'puppeteer-core', 'sql.js'] },
+  },
+  {
+    // 4.5 Windows parity (core): headless core, CLI, hooks, worktrees, pcode serve, LSP.
+    entry: 'release-4.5-core.test.ts',
+    outfile: 'release-4.5-core.test.cjs',
+    options: { external: ['vscode', 'puppeteer-core', 'sql.js'] },
+  },
+  {
+    // 4.5 Windows parity (mcp): MCP stdio spawn, OAuth storage, catalog, skill sources.
+    entry: 'release-4.5-mcp.test.ts',
+    outfile: 'release-4.5-mcp.test.cjs',
+    options: { external: ['vscode', 'puppeteer-core', 'sql.js'] },
+  },
+  {
+    // 4.5 Windows parity (ide): extension host, login/cookies, webview, installers.
+    entry: 'release-4.5-ide.test.ts',
+    outfile: 'release-4.5-ide.test.cjs',
+    options: { external: ['vscode', 'puppeteer-core', 'sql.js'] },
+  },
 ];
 
 const only = process.argv[2];

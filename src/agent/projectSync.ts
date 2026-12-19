@@ -8,7 +8,9 @@ import {
   ProjectUploadInput,
 } from '../api/projectClient';
 import { AccountSession } from '../api/types';
-import { isBinaryPath, toPosixRelative } from './tools';
+import { isWindows } from '../core/platform';
+import { atomicWriteFile, normalizePathForPlatformCompare } from '../core/winFs';
+import { isBinaryPath, isInsideWorkspace, toPosixRelative } from './tools';
 
 const IGNORED_UPLOAD_DIRS = new Set([
   '.git',
@@ -30,6 +32,12 @@ const IGNORED_UPLOAD_DIRS = new Set([
   '.kilocode',
 ]);
 
+const IGNORED_UPLOAD_DIRS_LOWER = new Set([...IGNORED_UPLOAD_DIRS].map((d) => d.toLowerCase()));
+
+function isIgnoredUploadDir(name: string): boolean {
+  return isWindows() ? IGNORED_UPLOAD_DIRS_LOWER.has(name.toLowerCase()) : IGNORED_UPLOAD_DIRS.has(name);
+}
+
 const CODE_PRIORITY_EXTENSIONS = new Set([
   '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs',
   '.py', '.go', '.rs', '.java', '.kt', '.swift',
@@ -44,9 +52,10 @@ const MAX_PERPLEXITY_ATTACHMENTS = 30;
 const SECRET_FILE_REGEXES: RegExp[] = [
   /(^|\/)\.env($|\.)/i,
   /(^|\/)[^/]+\.env($|\.)/i,
-  /\.(pem|key|p12|pfx|jks|keystore|kdbx)$/i,
+  /\.(pem|key|ppk|p12|pfx|jks|keystore|kdbx)$/i,
   /(^|\/)(id_rsa|id_dsa|id_ecdsa|id_ed25519)(\.pub)?$/i,
-  /(^|\/)\.(npmrc|pypirc|netrc|git-credentials|aws)$/i,
+  /(^|\/)(?:\.(?:npmrc|pypirc|netrc|git-credentials|aws)|_netrc)$/i,
+  /(^|\/)\.aws\//i,
   /(^|\/)(secrets?|credentials?)\.(json|ya?ml|toml|env|txt)$/i,
 ];
 
@@ -98,7 +107,7 @@ export interface ProjectSyncResult {
 }
 
 export function isSecretUploadPath(relPosix: string): boolean {
-  const normalized = relPosix.replace(/\\/g, '/');
+  const normalized = relPosix.trim().replace(/\\/g, '/');
   if (SECRET_TEMPLATE_ALLOWLIST.test(normalized)) {
     return false;
   }
@@ -106,7 +115,10 @@ export function isSecretUploadPath(relPosix: string): boolean {
 }
 
 export function hashWorkspaceRoot(workspaceRoot: string): string {
-  return crypto.createHash('sha256').update(path.resolve(workspaceRoot)).digest('hex');
+  const normalized = (isWindows() || /^[a-zA-Z]:[\\/]/.test(workspaceRoot))
+    ? normalizePathForPlatformCompare(workspaceRoot)
+    : path.resolve(workspaceRoot);
+  return crypto.createHash('sha256').update(normalized).digest('hex');
 }
 
 export function projectUrlFor(collectionUuid: string, slug?: string): string {
@@ -143,7 +155,7 @@ export async function loadProjectSyncState(workspaceRoot: string): Promise<Proje
 export async function saveProjectSyncState(workspaceRoot: string, state: ProjectSyncState): Promise<void> {
   const target = stateFilePath(workspaceRoot);
   await fs.promises.mkdir(path.dirname(target), { recursive: true });
-  await fs.promises.writeFile(target, JSON.stringify(state, null, 2), 'utf8');
+  await atomicWriteFile(target, JSON.stringify(state, null, 2));
 }
 
 export async function clearProjectSyncState(workspaceRoot: string): Promise<void> {
@@ -154,6 +166,44 @@ export async function clearProjectSyncState(workspaceRoot: string): Promise<void
  * Selects workspace code files suitable for uploading directly to a Perplexity Project (Space).
  * Priority order: explicit paths -> open tabs -> manifest/entry files -> source files.
  */
+/**
+ * Resolves a candidate file path (from editor priorityPaths or workspace walk) against `workspaceRoot`
+ * and rejects any path outside the workspace — including Windows cross-drive (`C:\repo` vs `D:\...`)
+ * and UNC (`\\server\share\...`) paths where `path.relative` does not start with `..`.
+ */
+export function resolveWorkspaceUploadRelative(
+  workspaceRoot: string,
+  candidate: string,
+): { abs: string; rel: string } | undefined {
+  const winMode = /^[a-zA-Z]:[\\/]/.test(workspaceRoot) || workspaceRoot.startsWith('\\\\');
+  const p = winMode ? path.win32 : path;
+  const root = p.resolve(workspaceRoot);
+  const isWinAbs = /^[a-zA-Z]:[\\/]/.test(candidate) || candidate.startsWith('\\\\');
+  if (isWinAbs && !winMode) {
+    return undefined;
+  }
+  const abs = (p.isAbsolute(candidate) || isWinAbs)
+    ? p.resolve(candidate)
+    : p.resolve(root, winMode ? candidate.replace(/\//g, '\\') : candidate.replace(/\\/g, '/'));
+  if (!winMode && !isInsideWorkspace(root, abs)) {
+    return undefined;
+  }
+  const rawRel = p.relative(root, abs);
+  const rel = rawRel.replace(/\\/g, '/');
+  if (
+    !rel
+    || rel === '.'
+    || rel === '..'
+    || rel.startsWith('../')
+    || p.isAbsolute(rawRel)
+    || /^[a-zA-Z]:/.test(rel)
+    || rel.startsWith('//')
+  ) {
+    return undefined;
+  }
+  return { abs, rel };
+}
+
 export async function collectWorkspaceCodeFiles(
   workspaceRoot: string,
   options: {
@@ -165,18 +215,19 @@ export async function collectWorkspaceCodeFiles(
   const root = path.resolve(workspaceRoot);
   const picked: string[] = [];
   const seen = new Set<string>();
+  const seenKey = (rel: string) => (isWindows() ? rel.toLowerCase() : rel);
 
   const tryAdd = async (candidate: string): Promise<void> => {
     if (picked.length >= limit) {
       return;
     }
-    const abs = path.isAbsolute(candidate) ? path.resolve(candidate) : path.resolve(root, candidate);
-    const rel = toPosixRelative(root, abs);
-    if (!rel || rel === '.' || rel.startsWith('..') || seen.has(rel)) {
+    const resolved = resolveWorkspaceUploadRelative(root, candidate);
+    if (!resolved || seen.has(seenKey(resolved.rel))) {
       return;
     }
+    const { abs, rel } = resolved;
     const segments = rel.split('/');
-    if (segments.some((seg) => IGNORED_UPLOAD_DIRS.has(seg))) {
+    if (segments.some((seg) => isIgnoredUploadDir(seg))) {
       return;
     }
     if (isBinaryPath(abs) || isSecretUploadPath(rel)) {
@@ -187,7 +238,7 @@ export async function collectWorkspaceCodeFiles(
       if (!stat.isFile() || stat.size === 0 || stat.size > MAX_UPLOAD_FILE_BYTES) {
         return;
       }
-      seen.add(rel);
+      seen.add(seenKey(rel));
       picked.push(rel);
     } catch {
       // File may have been deleted or unreadable.
@@ -240,7 +291,7 @@ export async function collectWorkspaceCodeFiles(
         continue;
       }
       if (entry.isDirectory()) {
-        if (!IGNORED_UPLOAD_DIRS.has(entry.name)) {
+        if (!isIgnoredUploadDir(entry.name)) {
           queue.push(path.join(dir, entry.name));
         }
         continue;
@@ -250,7 +301,7 @@ export async function collectWorkspaceCodeFiles(
       }
       const abs = path.join(dir, entry.name);
       const rel = toPosixRelative(root, abs);
-      if (seen.has(rel) || isBinaryPath(abs) || isSecretUploadPath(rel)) {
+      if (seen.has(seenKey(rel)) || isBinaryPath(abs) || isSecretUploadPath(rel)) {
         continue;
       }
       const ext = path.extname(entry.name).toLowerCase();
@@ -344,7 +395,15 @@ export async function syncWorkspaceToProject(options: {
         continue;
       }
       const sha256 = sha256Buffer(content);
-      const cached = cachedFiles[relPath];
+      let cached = cachedFiles[relPath];
+      if (!cached && isWindows()) {
+        const lowerRel = relPath.toLowerCase();
+        const matchKey = Object.keys(cachedFiles).find((k) => k.toLowerCase() === lowerRel);
+        if (matchKey) {
+          cached = cachedFiles[matchKey];
+          cachedFiles[relPath] = cached;
+        }
+      }
       if (!options.forceResync && cached && cached.sha256 === sha256 && cached.s3ObjectUrl) {
         reusedCached.push(relPath);
         continue;

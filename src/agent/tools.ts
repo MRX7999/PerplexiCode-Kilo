@@ -8,6 +8,9 @@ import * as path from 'path';
 import { extractSingleFunctionHeader, findFunctionBlockEnd, parseFunctionHeaderLine } from './diffEngine';
 import { analyzeShellCommand, commandTouchesProtectedConfig, hasFileOutputRedirection } from './shellParser';
 import { DnsLookupFn, validateSafeFetchUrl } from './ssrf';
+import { isWindows, windowsCompat } from '../core/platform';
+import { windowsDenySegments, windowsElevation } from './winCommandPolicy';
+import { activeShell, createClixmlFilter, createConsoleDecoder, killProcessTree, mergeEnv, shellEnvAdditions, shellSpawnSpec, ShellInfo } from './winShell';
 
 /**
  * Workspace tool implementations. Everything VS Code specific goes through AgentHost so the
@@ -65,12 +68,13 @@ export const IGNORED_DIRS = new Set([
  * folders, which can stall on macOS permission prompts, so callers skip automatic scans.
  */
 export function isBroadScanRoot(dir: string, homeDir: string = os.homedir()): boolean {
-  const resolved = path.resolve(dir);
-  const normalize = (value: string) => (process.platform === 'win32' ? value.toLowerCase() : value);
-  if (homeDir && normalize(resolved) === normalize(path.resolve(homeDir))) {
+  const p = pathApi();
+  const resolved = p.resolve(dir);
+  const normalize = (value: string) => (isWindows() ? value.toLowerCase().replace(/[\\/]+$/, '') : value);
+  if (homeDir && normalize(resolved) === normalize(p.resolve(homeDir))) {
     return true;
   }
-  return normalize(resolved) === normalize(path.parse(resolved).root);
+  return normalize(resolved) === normalize(p.parse(resolved).root);
 }
 
 const BINARY_EXTENSIONS = new Set([
@@ -79,35 +83,54 @@ const BINARY_EXTENSIONS = new Set([
   '.woff', '.woff2', '.ttf', '.otf', '.eot', '.sqlite', '.db', '.vsix', '.node', '.o', '.a', '.pyc',
 ]);
 
+/** `path.win32` on Windows (or under `setPlatformForTests('win32')`), the native `path` otherwise. */
+function pathApi(): path.PlatformPath {
+  return isWindows() ? path.win32 : path;
+}
+
 function normalizePathForCompare(p: string): string {
-  const resolved = path.resolve(p);
-  if (process.platform === 'win32' || /^[a-zA-Z]:[\\/]/.test(p)) {
+  const resolved = pathApi().resolve(p);
+  if (isWindows() || /^[a-zA-Z]:[\\/]/.test(p)) {
     return resolved.replace(/^([a-zA-Z]):/, (_, drive: string) => `${drive.toUpperCase()}:`);
   }
   return resolved;
 }
 
-export function resolveWorkspacePath(cwd: string, relPath: string): string {
-  const cleaned = relPath.trim().replace(/^["'`]|["'`]$/g, '').replace(/^@[/\\]/, '');
-  const home = os.homedir() || process.env.HOME || process.env.USERPROFILE || '';
+export function resolveWorkspacePath(cwd: string, relPath: string, homeDir?: string): string {
+  const p = pathApi();
+  let cleaned = relPath.trim().replace(/^["'`]|["'`]$/g, '').replace(/^@[/\\]/, '');
+  if (isWindows()) {
+    // file:///C:/x URIs, and with the compat layer the Git Bash / MSYS spelling /c/Users/x of C:\Users\x.
+    const fileUri = /^file:\/\/\/([a-zA-Z]:[/\\].*)$/.exec(cleaned);
+    if (fileUri) {
+      cleaned = decodeURIComponent(fileUri[1]);
+    } else if (windowsCompat()) {
+      const msys = /^\/([a-zA-Z])(?:\/(.*))?$/.exec(cleaned);
+      if (msys && !fs.existsSync(p.resolve(cwd, cleaned))) {
+        cleaned = `${msys[1].toUpperCase()}:\\${(msys[2] || '').replace(/\//g, '\\')}`;
+      }
+    }
+  }
+  const home = homeDir ?? (os.homedir() || process.env.HOME || process.env.USERPROFILE || '');
   const expanded = (cleaned === '~' || cleaned.startsWith('~/') || cleaned.startsWith('~\\'))
-    ? path.join(home, cleaned.slice(2).replace(/\\/g, '/'))
+    ? p.join(home, cleaned.slice(2).replace(/\\/g, '/'))
     : cleaned;
-  return path.resolve(cwd, expanded);
+  return p.resolve(cwd, expanded);
 }
 
 export function toPosixRelative(cwd: string, absPath: string): string {
-  const rel = path.relative(normalizePathForCompare(cwd), normalizePathForCompare(absPath)) || '.';
+  const p = pathApi();
+  const rel = p.relative(normalizePathForCompare(cwd), normalizePathForCompare(absPath)) || '.';
   return rel.replace(/\\/g, '/');
 }
 
 export function isInsideWorkspace(cwd: string, absPath: string): boolean {
   const normCwd = normalizePathForCompare(cwd);
   const normAbs = normalizePathForCompare(absPath);
-  const rel = process.platform === 'win32'
+  const rel = isWindows()
     ? path.win32.relative(normCwd.toLowerCase(), normAbs.toLowerCase())
     : path.relative(normCwd, normAbs);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel) && !/^[a-zA-Z]:/.test(rel));
+  return rel === '' || (!rel.startsWith('..') && !pathApi().isAbsolute(rel) && !/^[a-zA-Z]:/.test(rel));
 }
 
 export function isBinaryPath(filePath: string): boolean {
@@ -246,7 +269,7 @@ export async function searchFilesTool(
 function runRipgrep(rg: string, root: string, regex: string, filePattern: string | undefined, signal: AbortSignal): Promise<string> {
   const args = ['--json', '-e', regex, '--context', '1', '--max-columns', '300', '--max-count', '50', '--no-messages'];
   if (filePattern) {
-    args.push('--glob', filePattern);
+    args.push('--glob', isWindows() ? filePattern.replace(/\\/g, '/') : filePattern);
   }
   for (const dir of IGNORED_DIRS) {
     args.push('--glob', `!**/${dir}/**`);
@@ -348,7 +371,7 @@ async function jsSearch(root: string, regex: RegExp, filePattern: string | undef
       } catch {
         continue;
       }
-      const lines = content.split(/\r?\n/);
+      const lines = content.replace(/^\uFEFF/, '').split(/\r?\n/);
       const out: string[] = [];
       lines.forEach((line, index) => {
         if (matches < 300 && regex.test(line)) {
@@ -365,6 +388,10 @@ async function jsSearch(root: string, regex: RegExp, filePattern: string | undef
 }
 
 export function globToRegex(glob: string): RegExp {
+  // Paths are matched in forward-slash form; `src\\**\\*.ts` from a Windows user/model never matched.
+  if (isWindows()) {
+    glob = glob.replace(/\\/g, '/');
+  }
   const braces = glob.replace(/\{([^}]+)\}/g, (_, inner: string) => `(${inner.split(',').map(escapeGlobPart).join('|')})`);
   const pattern = braces
     .split(/(\([^)]*\))/)
@@ -510,6 +537,10 @@ export function replaceExistingFunctionOnInsert(original: string, line: number, 
 }
 
 export function insertContent(original: string, line: number, content: string): string {
+  // A UTF-8 BOM (common for files saved by Visual Studio / Notepad on Windows) must stay at the very start.
+  if (original.startsWith('\uFEFF')) {
+    return `\uFEFF${insertContent(original.slice(1), line, content.replace(/^\uFEFF/, ''))}`;
+  }
   const replaced = replaceExistingFunctionOnInsert(original, line, content);
   if (replaced !== null) {
     return replaced;
@@ -908,8 +939,11 @@ export function isCommandAutoApproved(command: string, allowed: string[], denied
   }
 
   const shellPart = stripHeredocBodies(command);
+  if (windowsElevation(shellPart)) {
+    return false;
+  }
   const rawSegments = splitCommandChain(shellPart);
-  const allSegments = Array.from(new Set([...analysis.segments, ...rawSegments]));
+  const allSegments = Array.from(new Set([...analysis.segments, ...rawSegments, ...windowsDenySegments(shellPart)]));
   if (allSegments.length === 0) {
     return false;
   }
@@ -1032,7 +1066,10 @@ export function fullAutoCommandBlock(command: string, allowed: string[], denied:
     return { rule: `protected-config: ${protectedHit}`, reason: `The command touches a protected config (${protectedHit}).` };
   }
   const analysis = analyzeShellCommand(command);
-  const segments = Array.from(new Set([...analysis.segments, ...splitCommandChain(stripHeredocBodies(command)), ...shellCommandPositions(command), command.trim()].filter(Boolean)));
+  if (windowsElevation(command)) {
+    return { rule: 'sudo', reason: 'Windows elevation requires approval.' };
+  }
+  const segments = Array.from(new Set([...analysis.segments, ...splitCommandChain(stripHeredocBodies(command)), ...shellCommandPositions(command), ...windowsDenySegments(command), command.trim()].filter(Boolean)));
   const sudoAllowed = allowed.some((entry) => entry.trim() === 'sudo' || entry.trim().startsWith('sudo '));
   for (const segment of segments) {
     if (matchesCommandPrefix(segment, denied)) {
@@ -1045,80 +1082,129 @@ export function fullAutoCommandBlock(command: string, allowed: string[], denied:
   return undefined;
 }
 
+/** Spawn function used by `spawnShellCommand`; injectable for tests. */
+export type SpawnFn = (file: string, args: string[], options: cp.SpawnOptions) => cp.ChildProcess;
+
+/** How long to wait for the pipes to close after the shell exited / was killed (Windows). */
+const WINDOWS_PIPE_GRACE_MS = 3000;
+
 /** Default shell runner used by the VS Code host. */
 export function spawnShellCommand(
   command: string,
   cwd: string,
-  options: { signal: AbortSignal; timeoutMs: number; onOutput?: (chunk: string) => void; env?: NodeJS.ProcessEnv }
+  options: {
+    signal: AbortSignal;
+    timeoutMs: number;
+    onOutput?: (chunk: string) => void;
+    env?: NodeJS.ProcessEnv;
+    /** Tests only. */
+    spawn?: SpawnFn;
+    shell?: ShellInfo;
+    killTree?: (child: cp.ChildProcess) => void;
+  }
 ): Promise<CommandResult> {
   return new Promise((resolve) => {
-    const isWindows = process.platform === 'win32';
-    const shell = isWindows ? (process.env.COMSPEC || 'cmd.exe') : (process.env.SHELL || '/bin/zsh');
-    const args = isWindows ? ['/d', '/s', '/c', `"${command}"`] : ['-l', '-c', command];
+    const windows = isWindows();
+    const compat = windowsCompat();
+    const shellInfo = options.shell ?? activeShell();
+    const spec = shellSpawnSpec(shellInfo, command, compat);
     let output = '';
     let timedOut = false;
     let aborted = false;
     let finished = false;
-    const child = cp.spawn(shell, args, {
-      cwd,
-      env: {
-        ...process.env,
-        ...options.env,
-        PAGER: 'cat',
-        GIT_PAGER: 'cat',
-        TERM: 'dumb',
-        NO_COLOR: '1',
-        FORCE_COLOR: '0',
-        PYTHONIOENCODING: 'utf-8',
-        CI: process.env.CI || '',
-      },
-      detached: !isWindows,
-      windowsVerbatimArguments: isWindows,
-      windowsHide: true,
-    });
+    const baseEnv = mergeEnv(process.env, options.env);
+    const env = mergeEnv(baseEnv, {
+      PAGER: 'cat',
+      GIT_PAGER: 'cat',
+      TERM: 'dumb',
+      NO_COLOR: '1',
+      FORCE_COLOR: '0',
+      PYTHONIOENCODING: 'utf-8',
+      CI: process.env.CI || '',
+    }, shellEnvAdditions(shellInfo, baseEnv), spec.env);
+    const spawnFn: SpawnFn = options.spawn ?? ((file, args, spawnOptions) => cp.spawn(file, args, spawnOptions));
+    let child: cp.ChildProcess;
+    try {
+      child = spawnFn(spec.file, spec.args, {
+        cwd,
+        env,
+        detached: !windows,
+        windowsVerbatimArguments: spec.windowsVerbatimArguments,
+        windowsHide: true,
+        // Windows compat: no stdin, so `pause`, `set /p`, Read-Host or an npx/git prompt fails fast instead of hanging until the timeout.
+        ...(compat ? { stdio: ['ignore', 'pipe', 'pipe'] as cp.StdioOptions } : {}),
+      });
+    } catch (error) {
+      resolve({ exitCode: -1, output: (error as Error).message, timedOut, aborted });
+      return;
+    }
 
     const kill = () => {
-      try {
-        if (!isWindows && child.pid) {
-          process.kill(-child.pid, 'SIGTERM');
-        } else if (isWindows && child.pid) {
-          cp.spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-        } else {
-          child.kill('SIGTERM');
-        }
-      } catch {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // Process already exited.
-        }
+      if (options.killTree) {
+        options.killTree(child);
+        return;
       }
+      killProcessTree(child, undefined, { processGroup: !windows });
     };
 
-    const onData = (chunk: Buffer) => {
-      const text = stripAnsi(chunk.toString('utf8')).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    const makeDecoder = () => createConsoleDecoder({ oemFallback: compat });
+    const decoders = { stdout: makeDecoder(), stderr: makeDecoder() };
+    let outputClosed = false;
+    const endedWithCr = { stdout: false, stderr: false };
+    const emit = (raw: string, stream: 'stdout' | 'stderr' = 'stdout') => {
+      if (!raw || outputClosed) {
+        return;
+      }
+      // A CRLF split across two chunks must stay one newline.
+      const joined = endedWithCr[stream] && raw.startsWith('\n') ? raw.slice(1) : raw;
+      endedWithCr[stream] = raw.endsWith('\r');
+      const text = stripAnsi(joined).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      if (!text) {
+        return;
+      }
       output += text;
       if (output.length > 2_000_000) {
         output = output.slice(-1_000_000);
       }
       options.onOutput?.(text);
     };
-    child.stdout.on('data', onData);
-    child.stderr.on('data', onData);
+    child.stdout?.on('data', (chunk: Buffer) => emit(decoders.stdout.write(chunk), 'stdout'));
+    // PowerShell serializes its error stream as CLIXML on a redirected stderr; show readable text.
+    const clixml = shellInfo.kind === 'pwsh' || shellInfo.kind === 'powershell' ? createClixmlFilter() : undefined;
+    const stderrText = (text: string) => (clixml ? clixml.write(text) : text);
+    child.stderr?.on('data', (chunk: Buffer) => emit(stderrText(decoders.stderr.write(chunk)), 'stderr'));
+
+    let graceTimer: NodeJS.Timeout | undefined;
+    // On Windows a process started in the background (`start`, `Start-Process`, `cmd &`) can inherit
+    // the pipes and outlive both the shell and taskkill /T, so 'close' would never fire.
+    const armGrace = (exitCode: () => number | null) => {
+      if (!windows || graceTimer || finished) {
+        return;
+      }
+      graceTimer = setTimeout(() => {
+        finish(exitCode());
+        // The pipes are held by a process we could not kill: stop reading them so they cannot keep
+        // the event loop (pcode) alive or call onOutput after the result was returned.
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      }, WINDOWS_PIPE_GRACE_MS);
+    };
 
     const timer = options.timeoutMs > 0
       ? setTimeout(() => {
         timedOut = true;
         kill();
+        armGrace(() => null);
       }, options.timeoutMs)
       : undefined;
     const onAbort = () => {
       aborted = true;
       kill();
+      armGrace(() => null);
     };
     options.signal.addEventListener('abort', onAbort);
 
-    const finish = (exitCode: number | null) => {
+    function finish(exitCode: number | null) {
       if (finished) {
         return;
       }
@@ -1126,13 +1212,22 @@ export function spawnShellCommand(
       if (timer) {
         clearTimeout(timer);
       }
+      if (graceTimer) {
+        clearTimeout(graceTimer);
+      }
       options.signal.removeEventListener('abort', onAbort);
+      emit(decoders.stdout.end(), 'stdout');
+      emit(stderrText(decoders.stderr.end()) + (clixml ? clixml.end() : ''), 'stderr');
+      outputClosed = true;
       resolve({ exitCode, output, timedOut, aborted });
-    };
+    }
     child.on('error', (error) => {
       output += `\n${error.message}`;
       finish(-1);
     });
+    if (compat) {
+      child.on('exit', (code) => armGrace(() => code));
+    }
     child.on('close', (code) => finish(code));
   });
 }
@@ -1215,6 +1310,11 @@ export function searchAndReplaceContent(
     operations?: SearchReplaceOperation[];
   }
 ): { content: string; replacements: number } {
+  // Keep a UTF-8 BOM at the start and out of the search text (`^` on line 1 must still match).
+  if (original.startsWith('\uFEFF')) {
+    const inner = searchAndReplaceContent(original.slice(1), options);
+    return { content: `\uFEFF${inner.content}`, replacements: inner.replacements };
+  }
   const crlf = original.includes('\r\n');
   const normalized = original.replace(/\r\n/g, '\n');
   const ops: SearchReplaceOperation[] = Array.isArray(options.operations) && options.operations.length > 0

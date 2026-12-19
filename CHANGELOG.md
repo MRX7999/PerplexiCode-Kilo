@@ -2,6 +2,36 @@
 
 All notable changes to PerplexiCode Kilo. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [4.5.0] - 2026-12-19
+
+### Added
+- **Experimental Windows compatibility layer, on by default.** `perplexicodeKilo.agent.windowsCompat` (default `true`), **Settings → Commands → Windows compatibility layer**, `pcode --windows-compat` / `--no-windows-compat`, `PCODE_WINDOWS_COMPAT=0|1`, and `"windowsCompat"` in `settings.json`. The IDE setting and the CLI flag win over the environment variable, which wins over `settings.json`. It has no effect on macOS and Linux; switching it off returns the 4.4 behaviour while keeping the fixes below. `pcode doctor` prints the state, its source and the detected shell.
+- **Real shell on Windows (layer on).** Commands run in the first shell found — Git Bash, PowerShell 7, Windows PowerShell 5.1, then `cmd.exe` (WSL `bash.exe` is never picked) — instead of always `cmd.exe`; `PCODE_WINDOWS_SHELL` forces one. The system prompt names that shell and adds its syntax rules. PowerShell commands are passed with `-EncodedCommand`, `cmd.exe` is started under code page 65001, and output is decoded as UTF-8.
+- **Hooks through `sh` on Windows (layer on).** With Git for Windows installed, hook commands run through Git Bash, so hooks shared with macOS / Linux teammates work; `/c/Users/...` paths printed by a hook are translated.
+- **`pcode serve --socket <path>` on Windows (layer on).** The path maps to a named pipe `\\.\pipe\perplexicode-<hash>`; an explicit `\\.\pipe\name` is accepted with the layer on or off. The bearer token handshake is unchanged.
+- **MCP on Windows (layer on).** `%VAR%` and `~` in server configs are expanded, and stopping a server ends its whole process tree (`taskkill /T /F`).
+- **Rules on Windows (layer on).** Rules for `git`, `node`, `python`, `python3`, `pytest`, `go`, `cargo`, `npm`, `npx` and `tsc` also match their `.exe` / `.cmd` and upper-case spellings; CRLF between commands is treated as a line break.
+- **Windows CI.** The test suites now also run on `windows-latest`, including tests that start the real shells, DPAPI and a named pipe.
+
+### Fixed
+- **Commands.** The prompt named a different shell than the one that ran the command; multi-line commands ran only their first line under `cmd /c`; non-English output was garbled (OEM code page) and characters split between chunks became `�`; duplicate `Path` / `PATH` variables; commands waiting for input hung; a timed-out command whose child kept the pipes open never returned; glob patterns with backslashes never matched; `file:///C:/…` and Git Bash `/c/…` paths in tool arguments were not understood.
+- **Edits.** A byte order mark broke matching on line 1 in `apply_diff` and was injected into or dropped from files; `write_to_file`, `insert_content`, `search_and_replace` and Quick Edit changed CRLF files to mixed line ends; CRLF inside tool parameters and code fences.
+- **State and files.** A byte order mark in `credentials.json` / `state.json` made the next save drop the stored accounts; atomic saves of tasks and the journal failed when antivirus or an editor held the file (`EPERM` / `EBUSY`, now retried); reserved device names (`CON`, `NUL`, …) as file names; two tasks whose paths differed only in `C:` casing shared one compaction key; the same folder opened as `c:\` and `C:\` was treated as two projects (trust list, Project mode, MCP registry); `$&` and `$$` in a prompt were expanded during template replace.
+- **Hooks and worktrees.** Hook commands with quotes were mangled on the way to `cmd.exe`; a timed-out hook could hang the task.
+- **`pcode` and remote core.** `pcode serve --socket` failed with `EACCES` on Windows; the sign-in page opened with the URL cut at the first `&`; language servers installed as `.cmd` shims did not start and their diagnostics were lost when the server changed the drive-letter casing of a URI.
+- **MCP and skills.** Servers started through `npx` / `npm` / `uvx` `.cmd` shims failed with `ENOENT` or lost arguments with spaces; configs and lock files saved with a byte order mark were rejected; DPAPI token storage failed when Windows PowerShell 5.1 was started from a PowerShell 7 session (inherited `PSModulePath`) or was not on `PATH`, and flashed a console window; skill sources given as Windows paths or `file:///C:/…`; a failed skill update could leave the skill folder missing.
+- **Sign-in from the browser.** Cookie decryption returned an empty result on Windows; Chrome 127+ App-Bound (`v20`) cookies are now reported with a clear message instead of a decryption error; Brave and Comet profiles are detected; a cookie database locked by a running browser is retried; `LOCALAPPDATA` missing from the environment.
+- **IDE and chat.** Paths with spaces (`C:\Program Files\…`) in configured commands were split; a path such as `/src/foo.ts` was treated as absolute; console windows flashed when helper processes started; `@` mentions with backslashes; the bundled ripgrep was not found in editors that pack extensions into an archive; Enter during IME composition sent the message; the stop hint showed `⌘.` on Windows; backslash paths and CRLF lists in rendered replies.
+- **Installer.** `install.ps1` on Windows PowerShell 5.1: native command output was treated as an error, the download was slowed by the progress bar, TLS 1.2 was not enabled, paths with brackets, and a byte order mark in `SHA256SUMS.txt`.
+
+### Security
+- **Rules could be bypassed with Windows spellings.** `permissions.deny` / `permissions.ask` rules, denied prefixes and the `sudo` check now see through `GIT.EXE push`, quoted or caret-escaped program names, `cmd /c "…"`, `powershell -Command`, `pwsh -EncodedCommand` and `wsl …`; elevation through `runas`, `gsudo` or `Start-Process -Verb RunAs` is treated like `sudo`. These checks do not depend on the compatibility switch.
+- **Protected files.** Agent, MCP and hook configs can no longer be reached as `.MCP.JSON.`, `.CLAUDE\…`, through 8.3 short names or alternate data streams (`file::$DATA`); path rules understand drive letters, UNC and `\\?\` paths.
+- **Worktree confinement.** `git -C C:\other`, `cd ..\..`, `cd /d D:\`, `pushd`, `Set-Location`, `$env:GIT_DIR = …`, `mklink` / `New-Item -ItemType Junction` pointing outside and similar spellings can no longer take a subagent out of its isolated worktree. On every platform, working-directory options (`--prefix`, `--cwd`, `--dir`, `--directory`, `--chdir`, `--working-directory`, `-C` of `make` / `tar` / `npm` / `pnpm`, including the `--opt=value` form) are now checked like `git -C`; before, `npm --prefix=../..` passed.
+- **Project mode.** A file open from another drive or a network share is no longer picked for upload as part of the workspace.
+- **Project mode upload filter.** Secret files under backslash paths, `.aws\credentials`, `_netrc` and `.ppk` keys are excluded from uploads.
+- **Diagnostics bundle.** The Windows user name in `C:\Users\<name>\…` paths is redacted.
+
 ## [4.4.0] - 2026-12-15
 
 ### Added

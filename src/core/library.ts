@@ -3,6 +3,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { MODES } from '../agent/modes';
 import { loadSkills, loadSubagents, SkillDefinition, SubagentDefinition } from './agents';
+import { stripBom } from './winCore';
 
 /**
  * 3.1 library: one-click presets for subagents, skills and tasks.
@@ -549,7 +550,7 @@ export function presetsFilePath(scope: LibraryScope, paths: LibraryPaths): strin
 
 function readPresetFile(file: string, source: TaskPreset['source']): TaskPreset[] {
   try {
-    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const parsed = JSON.parse(stripBom(fs.readFileSync(file, 'utf8')));
     const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.presets) ? parsed.presets : [];
     return list.map((item: unknown) => sanitizePreset(item, source)).filter((item: TaskPreset | undefined): item is TaskPreset => Boolean(item));
   } catch {

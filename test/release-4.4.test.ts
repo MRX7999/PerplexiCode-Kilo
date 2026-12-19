@@ -357,14 +357,14 @@ test('4.4 CLI parseArgs and pcode --help / doctor support multi-model routing fl
   assert.match(help.stdout + help.stderr, /--no-model-routing/);
 });
 
-test('4.4 package.json, package-lock.json, and CHANGELOG.md are aligned on version 4.4.0', () => {
+test('4.4 package.json, package-lock.json, and CHANGELOG.md are aligned (4.4.0 or later)', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8'));
   const lock = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package-lock.json'), 'utf8'));
   const changelog = fs.readFileSync(path.join(process.cwd(), 'CHANGELOG.md'), 'utf8');
 
-  assert.equal(pkg.version, '4.4.0');
-  assert.equal(lock.version, '4.4.0');
-  assert.equal(lock.packages[''].version, '4.4.0');
+  assert.match(pkg.version, /^4\.([4-9]|\d{2,})\.\d+$/);
+  assert.equal(lock.version, pkg.version);
+  assert.equal(lock.packages[''].version, pkg.version);
   assert.ok(pkg.contributes.configuration.properties['perplexicodeKilo.agent.modelRouting.enabled']);
   assert.ok(pkg.contributes.configuration.properties['perplexicodeKilo.agent.modelRouting.roles']);
   assert.ok(

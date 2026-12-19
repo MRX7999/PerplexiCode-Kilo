@@ -1,4 +1,5 @@
 import * as os from 'os';
+import { isWindows } from './platform';
 import type { TimedCoreEvent } from './types';
 
 /**
@@ -126,8 +127,12 @@ const SECRET_VALUE_PATTERNS: RegExp[] = [
   /([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+:[^/\s@]+@)/gi,
 ];
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 /** Scrubs cookies, CSRF tokens, auth headers, bearer/API tokens and URL credentials from text. */
-export function scrubSecretsFromText(input: string | undefined): string {
+export function scrubSecretsFromText(input: string | undefined, homeDir = os.homedir()): string {
   if (!input) {
     return '';
   }
@@ -135,10 +140,22 @@ export function scrubSecretsFromText(input: string | undefined): string {
   for (const pattern of SECRET_VALUE_PATTERNS) {
     clean = clean.replace(pattern, (_match, prefix) => (typeof prefix === 'string' && prefix.includes('://') ? `${prefix}[REDACTED]@` : '[REDACTED]'));
   }
-  // Redact any absolute home path usernames to `~`.
-  const home = os.homedir();
-  if (home && home.length > 1) {
-    clean = clean.split(home).join('~');
+  // Redact any absolute home path usernames to `~` (including Windows drive-casing, forward-slash, and JSON-escaped forms).
+  if (homeDir && homeDir.length > 1) {
+    const isWinHome = isWindows() || /^[a-zA-Z]:[\\/]/.test(homeDir) || homeDir.includes('\\');
+    if (isWinHome) {
+      const normalized = homeDir.replace(/[\\/]+$/, '');
+      const backslashForm = normalized.replace(/\//g, '\\');
+      const slashForm = normalized.replace(/\\/g, '/');
+      const jsonEscapedForm = backslashForm.replace(/\\/g, '\\\\');
+      // Match longest/most-escaped form first so `C:\\Users\\Me` is not partially replaced.
+      const variants = [...new Set([jsonEscapedForm, backslashForm, slashForm])].filter((v) => v.length > 1);
+      for (const variant of variants) {
+        clean = clean.replace(new RegExp(escapeRegExp(variant), 'gi'), '~');
+      }
+    } else {
+      clean = clean.split(homeDir).join('~');
+    }
   }
   return clean;
 }

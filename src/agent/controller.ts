@@ -81,7 +81,9 @@ import { AgentSettings, ModelSelection, PersistedTask, UiMessage } from './types
 import type { TodoItem } from './toolParser';
 import * as os from 'os';
 import { VsCodeAgentHost } from './vscodeHost';
+import { isTrueAbsolutePath, normalizeFsPathKey, splitCommandLine } from './winIdeHelpers';
 import { onDidChangeFallbackSetting, readSetting, writeSetting } from '../config/settingsStore';
+import { setWindowsCompat } from '../core/platform';
 
 type WebviewTarget = vscode.Webview;
 
@@ -312,7 +314,7 @@ export class AgentController implements vscode.Disposable {
     const fullText = doc.getText();
     const startOffset = doc.offsetAt(selectionRange.start);
     const endOffset = doc.offsetAt(selectionRange.end);
-    const relPath = vscode.workspace.asRelativePath(doc.uri, false);
+    const relPath = vscode.workspace.asRelativePath(doc.uri, false).replace(/\\/g, '/');
 
     const emitter = this.ensureQuickEditProvider();
     const sessionKey = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -406,11 +408,11 @@ export class AgentController implements vscode.Disposable {
     if (!this.mcpEnabled()) {
       return undefined;
     }
-    const key = path.resolve(cwd);
+    const key = normalizeFsPathKey(cwd);
     let registry = this.mcpRegistries.get(key);
     if (!registry) {
       registry = new McpRegistry({
-        cwd: key,
+        cwd: path.resolve(cwd),
         trustProject: vscode.workspace.isTrusted,
         extraConfigs: readSetting<string[]>('perplexicodeKilo.mcp.extraConfigs', []),
         serverEnv: (name, _scope, file, raw) => this.mcpCredentials.env(file, name, raw),
@@ -611,7 +613,7 @@ export class AgentController implements vscode.Disposable {
       if (!variables.length) continue;
       for (const file of files) await this.mcpCredentials.restore(file, entry.id, variables);
     }
-    this.mcpRegistries.get(path.resolve(cwd))?.reloadConfigs();
+    this.mcpRegistries.get(normalizeFsPathKey(cwd))?.reloadConfigs();
   }
 
   /** Native prompts keep credentials out of webview messages, settings and the transcript. */
@@ -875,6 +877,7 @@ export class AgentController implements vscode.Disposable {
       projectMode: config.get<boolean>('projectMode', false),
       projectAutoUpload: config.get<boolean>('projectAutoUpload', true),
       projectMaxFiles: clamp(config.get<number>('projectMaxFiles', 15), 1, 30),
+      windowsCompat: applyWindowsCompat(config.get<boolean>('windowsCompat', true)),
       modelRouting: normalizeModelRouting({
         enabled: config.get<boolean>('modelRouting.enabled', false),
         roles: config.get<Record<string, unknown>>('modelRouting.roles', {}),
@@ -1537,7 +1540,7 @@ export class AgentController implements vscode.Disposable {
     const selection = editor.selection.isEmpty
       ? new vscode.Range(0, 0, editor.document.lineCount, 0)
       : new vscode.Range(editor.selection.start, editor.selection.end);
-    const code = editor.document.getText(selection);
+    const code = editor.document.getText(selection).replace(/\r\n/g, '\n');
     const rel = root ? toPosixRelative(root, editor.document.uri.fsPath) : editor.document.fileName;
     const lines = `${selection.start.line + 1}-${selection.end.line + 1}`;
     const block = `@/${rel} (lines ${lines}):\n\`\`\`${editor.document.languageId}\n${code}\n\`\`\``;
@@ -1866,7 +1869,10 @@ export class AgentController implements vscode.Disposable {
         if (!root) {
           break;
         }
-        const abs = path.isAbsolute(message.path) ? message.path : resolveWorkspacePath(root, String(message.path));
+        const rawPath = String(message.path || '');
+        const abs = isTrueAbsolutePath(rawPath)
+          ? rawPath
+          : resolveWorkspacePath(root, rawPath.replace(/^[/\\]+/, ''));
         try {
           const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(abs));
           const editor = await vscode.window.showTextDocument(doc, { preview: true });
@@ -2630,7 +2636,7 @@ interface GitApi {
 
 function runGit(cwd: string, args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
-    cp.execFile('git', args, { cwd, maxBuffer: 20 * 1024 * 1024 }, (error, stdout) => {
+    cp.execFile('git', args, { cwd, maxBuffer: 20 * 1024 * 1024, windowsHide: true }, (error, stdout) => {
       if (error && !stdout) {
         reject(error);
         return;
@@ -2640,49 +2646,16 @@ function runGit(cwd: string, args: string[]): Promise<string> {
   });
 }
 
-/** Splits "npx -y @scope/server --flag 'a b'" into argv, honouring single/double quotes. */
-export function splitCommandLine(line: string): string[] {
-  const result: string[] = [];
-  let current = '';
-  let quote: string | undefined;
-  let hasToken = false;
-  for (let i = 0; i < line.length; i++) {
-    const char = line[i];
-    if (quote) {
-      if (char === quote) {
-        quote = undefined;
-      } else if (char === '\\' && quote === '"' && i + 1 < line.length) {
-        current += line[++i];
-      } else {
-        current += char;
-      }
-      continue;
-    }
-    if (char === '"' || char === "'") {
-      quote = char;
-      hasToken = true;
-    } else if (/\s/.test(char)) {
-      if (hasToken) {
-        result.push(current);
-        current = '';
-        hasToken = false;
-      }
-    } else if (char === '\\' && i + 1 < line.length) {
-      current += line[++i];
-      hasToken = true;
-    } else {
-      current += char;
-      hasToken = true;
-    }
-  }
-  if (hasToken) {
-    result.push(current);
-  }
-  return result;
-}
+export { splitCommandLine };
 
 function truncate(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max)}\n[... truncated ${text.length - max} characters ...]` : text;
+}
+
+/** 4.5: keeps the process-wide experimental Windows compatibility switch in sync with the IDE setting. */
+function applyWindowsCompat(enabled: boolean): boolean {
+  setWindowsCompat(enabled);
+  return enabled;
 }
 
 function clamp(value: number, min: number, max: number): number {

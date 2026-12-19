@@ -58,6 +58,7 @@ import {
   parseModelRouteEntries,
 } from '../core/modelRouting';
 import { cliStores, parseCookieInput } from '../core/nodeStores';
+import { setWindowsCompat, windowsCompatSetting } from '../core/platform';
 import { OpenAICompatibleProvider, openAIOptionsFromEnv } from '../core/openaiProvider';
 import { createPerplexityBackend } from '../core/perplexity';
 import {
@@ -79,6 +80,9 @@ import {
   WorktreeHookBlockedError,
 } from '../core/worktree';
 import { browserLogin } from './browserLogin';
+import { samePath, stripBom } from '../core/winCore';
+import { isWindows, windowsCompat, windowsCompatSource } from '../core/platform';
+import { activeShell, findGitBash } from '../agent/winShell';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const VERSION: string = (() => {
@@ -163,6 +167,8 @@ export interface CliOptions {
   modelRoutes: string[];
   /** 4.1 Auto Skill. */
   autoSkills?: boolean;
+  /** 4.5 Experimental Windows compatibility layer: `--windows-compat` / `--no-windows-compat`. */
+  windowsCompat?: boolean;
   /** 4.2 Full Auto: only this flag turns it on; settings files in a repository cannot. */
   fullAuto?: boolean;
   skillAs?: string;
@@ -398,6 +404,8 @@ export function parseArgs(argv: string[]): CliOptions {
       case '--no-model-routing': options.modelRouting = false; break;
       case '--auto-skills': options.autoSkills = true; break;
       case '--no-auto-skills': options.autoSkills = false; break;
+      case '--windows-compat': options.windowsCompat = true; setWindowsCompat(true); break;
+      case '--no-windows-compat': options.windowsCompat = false; setWindowsCompat(false); break;
       case '--full-auto': options.fullAuto = true; break;
       case '--no-full-auto': options.fullAuto = false; break;
       case '--as': options.skillAs = value().trim(); break;
@@ -472,6 +480,9 @@ Options:
   --max-rpm <n>               per-account requests-per-minute cap (default: 12)
   -w, --worktree [name]       isolate the task in a detached git worktree from HEAD (blocks symlink & git -C escapes)
   --auto-skills               let the agent search ClawHub / skills.sh and install a skill (every install asks)
+  --no-windows-compat         Windows only: switch off the experimental compatibility layer (shell detection,
+                              UTF-8 console output, sh hooks) and run commands through cmd.exe as in 4.4;
+                              also PCODE_WINDOWS_COMPAT=0 or "windowsCompat": false in settings.json
   --full-auto                 never wait for a person: tools and commands run without approval, the agent answers
                               its own questions and installs clean skills it finds; deny rules, denied commands,
                               protected configs and secrets are refused instead of asked
@@ -657,14 +668,28 @@ function agentSettings(options: CliOptions): AgentSettings {
   };
 }
 
+/** 4.5: How `pcode` opens an http(s) URL on Windows without cmd.exe parsing it; undefined for other schemes. */
+export function windowsBrowserOpenCommand(url: string): { command: string; args: string[] } | undefined {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return undefined;
+  return { command: 'rundll32.exe', args: ['url.dll,FileProtocolHandler', parsed.toString()] };
+}
+
 function trustedFile(): string {
   return path.join(perplexicodeHome(), 'trusted.json');
 }
 
 export function isTrusted(cwd: string): boolean {
   try {
-    const list = JSON.parse(fs.readFileSync(trustedFile(), 'utf8'));
-    return Array.isArray(list) && list.includes(path.resolve(cwd));
+    const list = JSON.parse(stripBom(fs.readFileSync(trustedFile(), 'utf8')));
+    // 4.5: Windows paths are case-insensitive; VS Code terminals often start in `c:\\...` while the
+    // folder was trusted as `C:\\...`, so hooks and MCP servers were reported untrusted again.
+    return Array.isArray(list) && list.some((entry) => typeof entry === 'string' && samePath(entry, cwd));
   } catch {
     return false;
   }
@@ -673,11 +698,12 @@ export function isTrusted(cwd: string): boolean {
 function trust(cwd: string): void {
   let list: string[] = [];
   try {
-    list = JSON.parse(fs.readFileSync(trustedFile(), 'utf8'));
+    list = JSON.parse(stripBom(fs.readFileSync(trustedFile(), 'utf8')));
+    if (!Array.isArray(list)) list = [];
   } catch {
     list = [];
   }
-  if (!list.includes(path.resolve(cwd))) list.push(path.resolve(cwd));
+  if (!list.some((entry) => typeof entry === 'string' && samePath(entry, cwd))) list.push(path.resolve(cwd));
   fs.mkdirSync(perplexicodeHome(), { recursive: true, mode: 0o700 });
   fs.writeFileSync(trustedFile(), JSON.stringify(list, null, 2), { mode: 0o600 });
 }
@@ -810,6 +836,7 @@ async function buildSession(options: CliOptions, ui: SessionUi): Promise<Session
     crossModelReview: options.crossModelReview ?? settings.crossModelReview ?? false,
     crossModelReviewModel: options.crossModelReviewModel ?? settings.crossModelReviewModel,
     autoSkills: options.autoSkills ?? settings.autoSkills ?? false,
+    windowsCompat: windowsCompatSetting(),
     fullAuto: Boolean(options.fullAuto),
     skillRegistries: settings.skillRegistries,
     modelRouting: effectiveModelRouting,
@@ -1943,7 +1970,10 @@ async function cmdMcp(options: CliOptions): Promise<number> {
               if (process.platform === 'darwin') {
                 spawnSync('open', [authUrl], { stdio: 'ignore' });
               } else if (process.platform === 'win32') {
-                spawnSync('cmd', ['/c', 'start', '', authUrl], { stdio: 'ignore' });
+                // 4.5: `cmd /c start` cut the URL at the first `&` (state, code_challenge lost) and let
+                // cmd interpret the rest. url.dll receives the URL verbatim; only http(s) is opened.
+                const opener = windowsBrowserOpenCommand(authUrl);
+                if (opener) spawnSync(opener.command, opener.args, { stdio: 'ignore', windowsHide: true });
               } else {
                 spawnSync('xdg-open', [authUrl], { stdio: 'ignore' });
               }
@@ -2432,7 +2462,21 @@ async function cmdDoctor(options: CliOptions): Promise<number> {
   for (const server of mcpServers) out(dim(`    ${server.scope.padEnd(7)} ${server.name} ← ${server.sourceFile}`));
   ok(true, `subagents: ${loadSubagents(options.cwd).length} · skills: ${loadSkills(options.cwd).length}`);
   ok(true, `sessions: ${sessionsDir()} (${listSessions({ workspace: options.cwd }).length} for this folder)`);
-  ok(os.platform() !== 'win32' || has('sh'), `shell: ${process.platform === 'win32' ? 'cmd/PowerShell (hooks need sh)' : '/bin/sh'}`);
+  if (isWindows()) {
+    // 4.5: report the experimental Windows compatibility layer and which shells commands and hooks use.
+    const compatOn = windowsCompatSetting();
+    ok(true, `Windows compatibility (experimental): ${compatOn ? 'on' : 'off'} (source: ${windowsCompatSource()})`);
+    const shell = activeShell();
+    ok(true, `shell for commands: ${shell.label} (${shell.path})`);
+    const bash = findGitBash();
+    if (windowsCompat()) {
+      ok(Boolean(bash), `hooks: ${bash ? `Git Bash ${bash}` : 'cmd.exe — Git Bash not found, sh hook scripts will fail (install Git for Windows)'}`);
+    } else {
+      ok(!projectDefinesHooks(options.cwd), 'hooks: cmd.exe (compatibility layer off; sh hook scripts need it on and Git Bash)');
+    }
+  } else {
+    ok(true, 'shell: /bin/sh');
+  }
   return 0;
 }
 

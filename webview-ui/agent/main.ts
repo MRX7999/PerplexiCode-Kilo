@@ -1,6 +1,13 @@
 import hljs from 'highlight.js/lib/common';
 import { Marked, Renderer } from 'marked';
 import { BRAND_MARK, icons, modeIcon, providerIcon } from './icons';
+import {
+  isImeComposingEvent,
+  isMacPlatform,
+  linkifyInlineFileCodes,
+  modeCycleShortcutHint,
+  preserveWindowsPathsInMarkdown,
+} from './winHelpers';
 import './styles.css';
 
 // -------------------------------------------------------------------------------------------------
@@ -172,10 +179,9 @@ function md(text: string | undefined): string {
     return '';
   }
   try {
-    const html = marked.parse(text, { async: false }) as string;
-    // Turn inline `path/to/file.ts:12` code spans into clickable file links.
-    return html.replace(/<code>([\w./@-]+\.[a-zA-Z0-9]{1,8})(?::(\d+))?<\/code>/g, (_m, file: string, line?: string) =>
-      `<code class="file-link" data-file="${escapeHtml(file)}"${line ? ` data-line="${line}"` : ''}>${escapeHtml(file)}${line ? `:${line}` : ''}</code>`);
+    const html = marked.parse(preserveWindowsPathsInMarkdown(text), { async: false }) as string;
+    // Turn inline `path/to/file.ts:12` or `src\file.ts:12` code spans into clickable file links.
+    return linkifyInlineFileCodes(html, escapeHtml);
   } catch {
     return `<p>${escapeHtml(text)}</p>`;
   }
@@ -573,8 +579,8 @@ function messageHtml(message: UiMessage): string {
 function renderUserText(text: string): string {
   const escaped = escapeHtml(text);
   return escaped
-    .replace(/(^|\s)(@\/[^\s]+|@repo|@problems|@git-changes|@selection)/g, '$1<span class="mention">$2</span>')
-    .replace(/\n/g, '<br>');
+    .replace(/(^|\s)(@[/\\][^\s]+|@repo|@problems|@git-changes|@selection)/g, '$1<span class="mention">$2</span>')
+    .replace(/\r?\n/g, '<br>');
 }
 
 function citationsHtml(citations?: string[]): string {
@@ -605,7 +611,7 @@ function toolHtml(message: UiMessage): string {
       body = `<div class="diff">${tool.diff.map((line) =>
         `<div class="diff-line ${line.type === '+' ? 'add' : line.type === '-' ? 'del' : line.type === '@' ? 'hunk' : ''}"><span class="sign">${line.type === ' ' ? '' : escapeHtml(line.type === '@' ? '' : line.type)}</span><span>${escapeHtml(line.text) || ' '}</span></div>`).join('')}</div>`;
     } else if (tool.name === 'update_todo_list' && tool.content) {
-      body = `<div class="todo-inline">${tool.content.split('\n').map((line) => `<div>${escapeHtml(line)}</div>`).join('')}</div>`;
+      body = `<div class="todo-inline">${tool.content.split(/\r?\n/).map((line) => `<div>${escapeHtml(line)}</div>`).join('')}</div>`;
     } else if (tool.content) {
       body = `<pre class="tool-output">${escapeHtml(tool.content)}</pre>`;
     } else if (tool.reason) {
@@ -1075,7 +1081,7 @@ function renderModeMenu(): void {
     <button class="menu-item ${mode.slug === state!.mode ? 'selected' : ''}" data-mode="${mode.slug}">
       ${modeIcon(mode.icon)}<div class="menu-text"><b>${escapeHtml(mode.name)}</b><span>${escapeHtml(mode.description)}</span></div>
       ${mode.slug === state!.mode ? `<span class="check">${icons.check}</span>` : ''}
-    </button>`).join('') + agentItems + '<div class="menu-foot muted">⌘. next mode · ⌘⇧. previous</div>';
+    </button>`).join('') + agentItems + `<div class="menu-foot muted">${modeCycleShortcutHint(isMacPlatform(navigator.platform, navigator.userAgent))}</div>`;
 }
 
 function renderModelMenu(): void {
@@ -1294,7 +1300,7 @@ function updatePopups(): void {
   slashState = undefined;
   const mentionMatch = /(^|\s)@([^\s@]*)$/.exec(before);
   if (mentionMatch) {
-    const query = mentionMatch[2].replace(/^\//, '');
+    const query = mentionMatch[2].replace(/^[/\\]/, '');
     const start = caret - mentionMatch[2].length - 1;
     if (!mentionState || mentionState.query !== query) {
       mentionState = { start, query, items: mentionState?.items || [], index: 0 };
@@ -1498,7 +1504,8 @@ function renderSettings(): void {
         <div class="field column"><div class="field-label"><b>Denied command prefixes</b><span class="muted">Always ask for these, even if allowed.</span></div>
           <textarea class="setting-text" data-setting-list="deniedCommands" rows="3">${escapeHtml(s.deniedCommands.join('\n'))}</textarea></div>
         ${field('commandTimeoutSeconds', 'Command timeout (s)', '0 disables the timeout', number('commandTimeoutSeconds', s.commandTimeoutSec, 0, 3600))}
-        ${field('terminalOutputLineLimit', 'Output line limit', 'Lines of command output sent to the model', number('terminalOutputLineLimit', s.terminalOutputLines, 20, 5000))}`;
+        ${field('terminalOutputLineLimit', 'Output line limit', 'Lines of command output sent to the model', number('terminalOutputLineLimit', s.terminalOutputLines, 20, 5000))}
+        ${field('windowsCompat', 'Experimental: Windows compatibility', 'On Windows: run commands in the detected shell (Git Bash, PowerShell 7, Windows PowerShell, cmd), read console output as UTF-8 and run hooks through sh. On by default; no effect on macOS/Linux.', checkbox('windowsCompat', s.windowsCompat !== false))}`;
       break;
     case 'context': {
       const proj = state.project;
@@ -2250,7 +2257,7 @@ function postSettingFromControl(target: HTMLInputElement | HTMLSelectElement | H
     return true;
   }
   if (data.settingList) {
-    post({ type: 'updateSetting', key: data.settingList, value: target.value.split('\n').map((line) => line.trim()).filter(Boolean) });
+    post({ type: 'updateSetting', key: data.settingList, value: target.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean) });
     return true;
   }
   if (data.modeInstructions) {
@@ -2323,6 +2330,9 @@ input.addEventListener('input', () => {
 input.addEventListener('click', updatePopups);
 
 input.addEventListener('keydown', (event) => {
+  if (isImeComposingEvent(event)) {
+    return;
+  }
   const popupItems = slashState?.items.length ? slashState : mentionState?.items.length ? mentionState : undefined;
   if (popupItems) {
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -2352,7 +2362,7 @@ input.addEventListener('keydown', (event) => {
       return;
     }
   }
-  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+  if (event.key === 'Enter' && !event.shiftKey) {
     event.preventDefault();
     send();
   }

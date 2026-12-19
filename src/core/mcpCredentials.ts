@@ -16,7 +16,7 @@ export function mcpCredentialKey(file: string, name: string, spec: unknown, vari
 
 export function readMcpCredentialSpec(file: string, name: string): unknown | undefined {
   try {
-    const root = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const root = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
     return root?.mcpServers?.[name];
   } catch {
     return undefined;

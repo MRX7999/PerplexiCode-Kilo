@@ -3,6 +3,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { MODES } from '../agent/modes';
 import { parseRule, ruleCoversTool } from './permissions';
+import { stripBom } from './winCore';
 
 /**
  * File based subagents, skills and memory, compatible with Claude Code layouts:
@@ -195,7 +196,7 @@ export function loadMemory(cwd: string, home = os.homedir()): Array<{ file: stri
     try {
       const stat = fs.statSync(file);
       if (!stat.isFile() || stat.size > 200_000) continue;
-      const text = expandImports(fs.readFileSync(file, 'utf8'), path.dirname(file), home, 0).trim();
+      const text = expandImports(stripBom(fs.readFileSync(file, 'utf8')), path.dirname(file), home, 0).trim();
       if (text) out.push({ file, text });
     } catch {
       // Missing memory file.
@@ -208,9 +209,10 @@ export function loadMemory(cwd: string, home = os.homedir()): Array<{ file: stri
 function expandImports(text: string, baseDir: string, home: string, depth: number): string {
   if (depth >= 4) return text;
   return text.replace(/^@(\S+)\s*$/gm, (line, ref: string) => {
-    const target = ref.startsWith('~/') ? path.join(home, ref.slice(2)) : path.resolve(baseDir, ref);
+    const target = ref.startsWith('~/') || ref.startsWith('~\\') ? path.join(home, ref.slice(2)) : path.resolve(baseDir, ref);
     try {
-      return expandImports(fs.readFileSync(target, 'utf8'), path.dirname(target), home, depth + 1);
+      // 4.5: files saved by Notepad start with a BOM, which also hid a first-line `@import`.
+      return expandImports(stripBom(fs.readFileSync(target, 'utf8')), path.dirname(target), home, depth + 1);
     } catch {
       return line;
     }

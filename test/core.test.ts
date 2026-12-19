@@ -273,7 +273,8 @@ test('journal: append-only JSONL, redaction, latest lookup and interrupted comma
   const raw = fs.readFileSync(journal.logPath, 'utf8');
   assert.ok(!raw.includes('sk-secret'), 'secrets must be redacted');
   assert.ok(!raw.includes('x'.repeat(4100)) && raw.includes('[5000 chars]'), 'large params must be truncated');
-  assert.strictEqual((fs.statSync(journal.logPath).mode & 0o777).toString(8), '600');
+  // Windows has no POSIX mode bits (stat reports 666); the journal lives in the user profile, protected by its ACL.
+  if (process.platform !== 'win32') assert.strictEqual((fs.statSync(journal.logPath).mode & 0o777).toString(8), '600');
   const sessions = listSessions({ workspace: root, dir });
   assert.strictEqual(sessions[0].id, 'task-abc123');
   assert.strictEqual(findSession('latest', { workspace: root, dir })?.id, 'task-abc123');

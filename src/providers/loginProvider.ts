@@ -1,7 +1,6 @@
 import * as vscode from 'vscode';
-import * as path from 'path';
-import * as fs from 'fs';
 import { ChromeCookieReader } from '../api/cookieReader';
+import { detectBrowserExecutable } from '../api/winBrowser';
 
 /**
  * Three login strategies:
@@ -122,7 +121,33 @@ export class LoginProvider {
           return result;
         }
 
-        // Not found
+        // Not found — surface actionable Windows diagnostics when available
+        if (this.cookieReader.lastFailureReason === 'app-bound-encryption') {
+          const browser = this.cookieReader.lastFailureBrowser || 'Chrome/Edge';
+          const action = await vscode.window.showWarningMessage(
+            `${browser} uses Windows App-Bound Encryption (v20), which prevents reading cookies directly from the database. Use Auto Login or Manual Paste instead.`,
+            'Auto Login',
+            'Use Manual Paste',
+            'Cancel'
+          );
+          if (action === 'Auto Login') { return this._autoLogin(); }
+          if (action === 'Use Manual Paste') { return this._manualLogin(); }
+          return null;
+        }
+
+        if (this.cookieReader.lastFailureReason === 'browser-locked') {
+          const browser = this.cookieReader.lastFailureBrowser || 'Your browser';
+          const action = await vscode.window.showWarningMessage(
+            `${browser} still locks the cookie database (a background process may still be running in the system tray). Close it completely or use Auto Login / Manual Paste.`,
+            'Auto Login',
+            'Use Manual Paste',
+            'Cancel'
+          );
+          if (action === 'Auto Login') { return this._autoLogin(); }
+          if (action === 'Use Manual Paste') { return this._manualLogin(); }
+          return null;
+        }
+
         const action = await vscode.window.showWarningMessage(
           'No Perplexity session found. Make sure you were logged in to perplexity.ai before closing the browser.',
           'Use Manual Paste',
@@ -408,40 +433,6 @@ export class LoginProvider {
   // Browser Detection
   // ══════════════════════════════════════════
   private _detectBrowserPath(): string | null {
-    const isWin = process.platform === 'win32';
-    const isMac = process.platform === 'darwin';
-    const candidates: string[] = [];
-
-    if (isWin) {
-      const pf = process.env['ProgramFiles'] || 'C:\\Program Files';
-      const pfx = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
-      const la = process.env['LOCALAPPDATA'] || '';
-      candidates.push(
-        path.join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-        path.join(pfx, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-        path.join(la, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-        path.join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-        path.join(pfx, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-        path.join(pf, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
-        path.join(la, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
-      );
-    } else if (isMac) {
-      candidates.push(
-        '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-        '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-        '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
-      );
-    } else {
-      candidates.push(
-        '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable',
-        '/usr/bin/chromium', '/usr/bin/chromium-browser',
-        '/usr/bin/microsoft-edge', '/usr/bin/brave-browser',
-      );
-    }
-
-    for (const c of candidates) {
-      try { if (fs.existsSync(c)) { return c; } } catch { continue; }
-    }
-    return null;
+    return detectBrowserExecutable();
   }
 }

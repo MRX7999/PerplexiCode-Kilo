@@ -35,3 +35,25 @@ jobs:
           name: perplexicode-kilo-vsix
           path: perplexicode-kilo.vsix
           retention-days: 14
+
+  windows:
+    # 4.5 Windows parity: the same type check, tests and CLI smoke on a real Windows runner.
+    runs-on: windows-latest
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Type check
+        run: npm run lint
+      - name: Unit, agent, core and CLI tests
+        run: npm test
+      - name: CLI smoke
+        shell: pwsh
+        run: |
+          node out/cli.js --version
+          node out/cli.js --help | Out-Null
+          node out/cli.js doctor

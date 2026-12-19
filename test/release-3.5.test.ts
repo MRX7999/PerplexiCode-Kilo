@@ -118,7 +118,7 @@ class CountingHost implements AgentHost {
     this.commandRunCount += 1;
     this.executedCommands.push(command);
     return new Promise<{ output: string; exitCode: number | null; timedOut?: boolean }>((resolve) => {
-      const child = spawn('/bin/sh', ['-c', command], { cwd });
+      const child = spawn(process.platform === 'win32' ? 'sh' : '/bin/sh', ['-c', command], { cwd });
       let output = '';
       child.stdout.on('data', (chunk: Buffer) => {
         const s = chunk.toString();
@@ -1087,7 +1087,7 @@ test('F07: install.sh and install.ps1 verify VSIX SHA256 against SHA256SUMS.txt 
 
   const ps1Source = fs.readFileSync(path.resolve(process.cwd(), 'scripts', 'install.ps1'), 'utf8');
   assert.match(ps1Source, /SHA256SUMS\.txt/);
-  assert.match(ps1Source, /Get-FileHash\s+-Path\s+\$TargetFile\s+-Algorithm\s+SHA256/);
+  assert.match(ps1Source, /Get-FileHash\s+-(?:Literal)?Path\s+\$TargetFile\s+-Algorithm\s+SHA256/);
   assert.match(ps1Source, /SHA256 mismatch/);
 });
 

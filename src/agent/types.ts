@@ -146,6 +146,12 @@ export interface AgentSettings {
   projectAutoUpload?: boolean;
   /** 4.3 Experimental: maximum workspace code files uploaded per sync batch (1..30). */
   projectMaxFiles?: number;
+  /**
+   * 4.5 Experimental (default on): Windows compatibility layer. On Windows the agent picks a real shell
+   * (Git Bash, PowerShell 7, Windows PowerShell, cmd), tells the model which syntax to use, decodes
+   * console output as UTF-8 and runs hooks through sh when it is installed. No effect on macOS/Linux.
+   */
+  windowsCompat?: boolean;
   /** 4.4 Multi-Model Action Routing: assign different models/thinking/compute modes per role or action. */
   modelRouting?: ModelRoutingConfig;
 }

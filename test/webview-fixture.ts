@@ -26,7 +26,7 @@ const host: AgentHost = {
   readFile: (p) => fs.promises.readFile(p, 'utf8'),
   writeFile: (p, c) => fs.promises.writeFile(p, c),
   runCommand: (command, cwd, options) => new Promise((resolve) => {
-    const child = spawn('/bin/sh', ['-c', command], { cwd });
+    const child = spawn(process.platform === 'win32' ? 'sh' : '/bin/sh', ['-c', command], { cwd });
     let output = '';
     child.stdout.on('data', (d) => { output += d; options.onOutput?.(String(d)); });
     child.on('close', (code) => resolve({ output, exitCode: code }));

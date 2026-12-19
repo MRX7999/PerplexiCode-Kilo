@@ -3,6 +3,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { AgentHost, CommandResult, LspQueryRequest, spawnShellCommand } from '../agent/tools';
 import { LspManager } from './lsp';
+import { isWindows } from './platform';
+import { renameWithRetry } from './winCore';
 
 /** AgentHost for plain Node (CLI, CI, SSH sessions on a VPS). No editor required. */
 export class NodeAgentHost implements AgentHost {
@@ -34,7 +36,13 @@ export class NodeAgentHost implements AgentHost {
     if (mode !== undefined) {
       await fs.promises.chmod(tmp, mode & 0o7777).catch(() => undefined);
     }
-    await fs.promises.rename(tmp, absPath);
+    try {
+      // 4.5: on Windows an editor, the indexer or antivirus can hold the target for a moment (EPERM/EBUSY).
+      await renameWithRetry(tmp, absPath);
+    } catch (error) {
+      await fs.promises.rm(tmp, { force: true }).catch(() => undefined);
+      throw error;
+    }
   }
 
   async deleteFile(absPath: string): Promise<void> {
@@ -62,8 +70,15 @@ export class NodeAgentHost implements AgentHost {
   ripgrepPath(): string | undefined {
     if (this.rg === undefined) {
       try {
-        const which = process.platform === 'win32' ? 'where rg' : 'command -v rg';
-        this.rg = cp.execSync(which, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], shell: process.platform === 'win32' ? undefined : '/bin/sh' }).split(/\r?\n/)[0].trim() || null;
+        if (isWindows()) {
+          // 4.5: `where` lists every match; prefer a real executable over a `.cmd`/`.ps1` shim that
+          // spawn() cannot start without a shell (EINVAL since Node 18.20.2 / 20.12.2).
+          const found = cp.execFileSync('where', ['rg'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
+            .split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+          this.rg = found.find((entry) => /\.(exe|com)$/i.test(entry)) || null;
+        } else {
+          this.rg = cp.execSync('command -v rg', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], shell: '/bin/sh' }).split(/\r?\n/)[0].trim() || null;
+        }
       } catch {
         this.rg = null;
       }
