@@ -68,6 +68,20 @@ test('4.5: Windows dynamic syntax and elevation stay interactive', () => windows
   assert.equal(windowsElevation('echo "runas example"'), false);
 }));
 
+test('4.5: canonical segments preserve path separators for worktree checks', () => windows(() => {
+  for (const enabled of [false, true]) {
+    setWindowsCompat(enabled);
+    for (const command of [
+      String.raw`cd /d "C:\Мой проект\src"`, String.raw`cd ..\other`,
+      String.raw`git -C C:\repo status`, String.raw`pushd "\\server\shared folder\repo"`,
+    ]) {
+      const parsed = analyzeShellCommand(command);
+      assert.equal(parsed.valid, true, command);
+      assert.deepEqual(parsed.segments, [command]);
+    }
+  }
+}));
+
 test('4.5: drive, absolute, UNC, extended and relative Windows permission paths', () => windows(() => {
   const file = String.raw`c:\пользователь\MY REPO\Src\Index.TS`;
   for (const rule of [String.raw`src\**`, 'SRC/*.ts', '//C:/Пользователь/My Repo/src/**', cwd + '/src/**']) {

@@ -426,6 +426,7 @@ interface ParsedWord {
 /** Tokenizes a single simple command segment into words, unquoting static quotes/escapes. */
 function tokenizeSegmentWords(segment: string): { valid: boolean; reason?: string; words: ParsedWord[]; hasHereString: boolean } {
   const words: ParsedWord[] = [];
+  const win = isWindows();
   let value = '';
   let raw = '';
   let inWord = false;
@@ -463,7 +464,7 @@ function tokenizeSegmentWords(segment: string): { valid: boolean; reason?: strin
         raw += ch;
         continue;
       }
-      if (ch === '\\' && i + 1 < segment.length && ['"', '\\', '$', '`'].includes(segment[i + 1])) {
+      if (!win && ch === '\\' && i + 1 < segment.length && ['"', '\\', '$', '`'].includes(segment[i + 1])) {
         value += segment[i + 1];
         raw += ch + segment[i + 1];
         i += 1;
@@ -517,6 +518,13 @@ function tokenizeSegmentWords(segment: string): { valid: boolean; reason?: strin
       if (i + 1 >= segment.length) {
         return { valid: false, reason: 'Trailing backslash in segment.', words: [], hasHereString };
       }
+      // Worktree confinement consumes these words too. Win32 separators in
+      // C:\src and ..\src are literal, not POSIX escapes for the next letter.
+      if (win) {
+        value += ch;
+        raw += ch;
+        continue;
+      }
       value += segment[i + 1];
       raw += ch + segment[i + 1];
       i += 1;
@@ -565,6 +573,9 @@ function tokenizeSegmentWords(segment: string): { valid: boolean; reason?: strin
 function formatCanonicalCommand(words: ParsedWord[]): string {
   return words
     .map((w, idx) => {
+      if (isWindows() && w.value.includes('\\') && /\s/.test(w.value) && !w.value.includes('"')) {
+        return `"${w.value}"`;
+      }
       if (idx === 0) {
         return w.value;
       }
