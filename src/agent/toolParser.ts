@@ -426,7 +426,7 @@ function finalizeParams(name: string, params: Record<string, string>): Record<st
     params.cwd = unwrapAutoLinkedUrls(decodeEntities(params.cwd)).replace(/^["'`]|["'`]$/g, '').trim();
   }
   if (typeof params.command === 'string') {
-    params.command = unwrapAutoLinkedUrls(decodeEntities(params.command));
+    params.command = unwrapAutoLinkedUrls(decodeEntities(params.command)).replace(/\r\n/g, '\n');
   }
   if (typeof params.url === 'string') {
     params.url = unwrapAutoLinkedUrls(decodeEntities(params.url)).replace(/^["'`<]|[>"'`]$/g, '').trim();
@@ -465,7 +465,7 @@ function trimBody(value: string): string {
 
 /** Models sometimes wrap file content in a markdown fence inside <content>. */
 export function stripWrappingFence(content: string): string {
-  const match = content.match(/^\s*```[^\n`]*\n([\s\S]*?)\n```\s*$/);
+  const match = content.match(/^\s*```[^\r\n`]*\r?\n([\s\S]*?)\r?\n```\s*$/);
   return match ? match[1] : content;
 }
 
@@ -493,7 +493,7 @@ function cleanupProse(text: string): string {
   return text
     .replace(echoedFence, '')
     .replace(/```(?:xml|html)?\s*$/i, '')
-    .replace(/\n{3,}/g, '\n\n')
+    .replace(/(?:\r?\n){3,}/g, '\n\n')
     .trim();
 }
 

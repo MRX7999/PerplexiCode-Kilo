@@ -2029,9 +2029,13 @@ export class AgentTask {
         return missing('content');
       }
       next = stripWrappingFence(params.content);
-      next = next.replace(/^\n/, '');
-      if (/^\s*\d+ \| /.test(next) && next.split('\n').every((line) => !line.trim() || /^\s*\d+ \| /.test(line))) {
-        next = next.split('\n').map((line) => line.replace(/^\s*\d+ \| /, '')).join('\n');
+      next = next.replace(/^\r?\n/, '');
+      const nextLf = next.replace(/\r\n/g, '\n');
+      const nextLines = nextLf.split('\n');
+      if (/^\s*\d+ \| /.test(nextLf) && nextLines.every((line) => !line.trim() || /^\s*\d+ \| /.test(line))) {
+        next = nextLines.map((line) => line.replace(/^\s*\d+ \| /, '')).join('\n');
+      } else {
+        next = nextLf;
       }
       if (original !== null && original.endsWith('\n') && !next.endsWith('\n')) {
         next += '\n';
@@ -2047,6 +2051,14 @@ export class AgentTask {
       if (expected && expected > 50 && actualLines < expected * 0.7) {
         this.consecutiveMistakes += 1;
         return this.pushToolError(tool.name, `The content looks truncated: line_count says ${expected} but only ${actualLines} lines were received. Split the file into smaller edits (write a smaller file, then use insert_content / apply_diff).`, settings);
+      }
+      if (original !== null) {
+        if (original.includes('\r\n')) {
+          next = next.replace(/\n/g, '\r\n');
+        }
+        if (original.startsWith('\uFEFF') && !next.startsWith('\uFEFF')) {
+          next = `\uFEFF${next}`;
+        }
       }
     } else if (tool.name === 'apply_diff') {
       if (!params.diff) {

@@ -26,7 +26,7 @@ export interface DiffApplyResult {
 const BLOCK_REGEX = /<{5,9} SEARCH>?[ \t]*\n([\s\S]*?)\n?={5,9}[ \t]*\n([\s\S]*?)\n?>{5,9} REPLACE>?/g;
 
 export function parseDiffBlocks(diff: string): DiffBlock[] {
-  const normalized = diff.replace(/\r\n/g, '\n');
+  const normalized = diff.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
   const blocks: DiffBlock[] = [];
   const seen = new Set<string>();
   let match: RegExpExecArray | null;
@@ -66,8 +66,10 @@ export function applyDiff(original: string, diff: string): DiffApplyResult {
     };
   }
 
-  const eol = original.includes('\r\n') ? '\r\n' : '\n';
-  let lines = original.replace(/\r\n/g, '\n').split('\n');
+  const hasBom = original.startsWith('\uFEFF');
+  const withoutBom = hasBom ? original.slice(1) : original;
+  const eol = withoutBom.includes('\r\n') ? '\r\n' : '\n';
+  let lines = withoutBom.replace(/\r\n/g, '\n').split('\n');
   const failures: string[] = [];
   let applied = 0;
   // Apply bottom-up when start lines are known so earlier line numbers stay valid.
@@ -122,7 +124,7 @@ export function applyDiff(original: string, diff: string): DiffApplyResult {
 
   return {
     success: failures.length === 0,
-    content: lines.join(eol),
+    content: (hasBom ? '\uFEFF' : '') + lines.join(eol),
     applied,
     failures,
   };

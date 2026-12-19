@@ -58,7 +58,7 @@ export function extractStreamingQuickEditCode(rawStreamedText: string, originalI
     let body = trimmedStart.slice(fenceOpen[0].length);
     const fenceCloseIdx = body.lastIndexOf('\n```');
     if (fenceCloseIdx !== -1 && body.slice(fenceCloseIdx + 4).trim() === '') {
-      body = body.slice(0, fenceCloseIdx);
+      body = body.slice(0, fenceCloseIdx).replace(/\r$/, '');
     } else if (body.endsWith('```')) {
       body = body.slice(0, -3).replace(/\r?\n$/, '');
     }
@@ -99,7 +99,10 @@ export class QuickEditStreamAssembler {
 
   update(accumulatedModelText: string): StreamingDiffSnapshot {
     this.latestRaw = accumulatedModelText;
-    const replacementCode = extractStreamingQuickEditCode(accumulatedModelText);
+    const rawReplacement = extractStreamingQuickEditCode(accumulatedModelText);
+    const replacementCode = this.fullDocumentText.includes('\r\n')
+      ? rawReplacement.replace(/\r?\n/g, '\r\n')
+      : rawReplacement;
     const before = this.fullDocumentText.slice(0, this.selectionStartOffset);
     const after = this.fullDocumentText.slice(this.selectionEndOffset);
     const previewFullDocument = `${before}${replacementCode}${after}`;

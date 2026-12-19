@@ -282,7 +282,7 @@ export function assembleAndInspectPrompt(inputs: PromptAssemblyInputs): {
           : (effectiveRepoMap ? `<repo_map>\n${effectiveRepoMap}\n</repo_map>` : undefined);
       if (rawBlock && systemPrompt.includes(rawBlock)) {
         const compacted = truncateMiddle(rawBlock, targetLen);
-        systemPrompt = systemPrompt.replace(rawBlock, compacted);
+        systemPrompt = systemPrompt.replace(rawBlock, () => compacted);
         const saved = Math.max(0, rawBlock.length - compacted.length);
         compactedCharsSaved += saved;
         item.chars = compacted.length;
