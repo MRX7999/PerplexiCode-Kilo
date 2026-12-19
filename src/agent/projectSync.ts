@@ -10,7 +10,7 @@ import {
 import { AccountSession } from '../api/types';
 import { isWindows } from '../core/platform';
 import { atomicWriteFile, normalizePathForPlatformCompare } from '../core/winFs';
-import { isBinaryPath, toPosixRelative } from './tools';
+import { isBinaryPath, isInsideWorkspace, toPosixRelative } from './tools';
 
 const IGNORED_UPLOAD_DIRS = new Set([
   '.git',
@@ -183,12 +183,19 @@ export async function collectWorkspaceCodeFiles(
     if (picked.length >= limit) {
       return;
     }
-    const isWinAbs = /^[a-zA-Z]:[\\/]/.test(candidate);
+    const isWinAbs = /^[a-zA-Z]:[\\/]/.test(candidate) || candidate.startsWith('\\\\');
     const abs = (path.isAbsolute(candidate) || isWinAbs)
       ? path.resolve(candidate)
       : path.resolve(root, candidate.replace(/\\/g, '/'));
+    if (isWinAbs && !path.isAbsolute(candidate)) {
+      // Cross-drive or Windows absolute path passed on POSIX test runner cannot be inside a POSIX root.
+      return;
+    }
+    if (!isInsideWorkspace(root, abs)) {
+      return;
+    }
     const rel = toPosixRelative(root, abs);
-    if (!rel || rel === '.' || rel.startsWith('..') || seen.has(seenKey(rel))) {
+    if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel) || /^[a-zA-Z]:/.test(rel) || seen.has(seenKey(rel))) {
       return;
     }
     const segments = rel.split('/');
