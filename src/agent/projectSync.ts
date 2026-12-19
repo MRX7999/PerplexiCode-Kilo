@@ -166,6 +166,44 @@ export async function clearProjectSyncState(workspaceRoot: string): Promise<void
  * Selects workspace code files suitable for uploading directly to a Perplexity Project (Space).
  * Priority order: explicit paths -> open tabs -> manifest/entry files -> source files.
  */
+/**
+ * Resolves a candidate file path (from editor priorityPaths or workspace walk) against `workspaceRoot`
+ * and rejects any path outside the workspace — including Windows cross-drive (`C:\repo` vs `D:\...`)
+ * and UNC (`\\server\share\...`) paths where `path.relative` does not start with `..`.
+ */
+export function resolveWorkspaceUploadRelative(
+  workspaceRoot: string,
+  candidate: string,
+): { abs: string; rel: string } | undefined {
+  const winMode = /^[a-zA-Z]:[\\/]/.test(workspaceRoot) || workspaceRoot.startsWith('\\\\');
+  const p = winMode ? path.win32 : path;
+  const root = p.resolve(workspaceRoot);
+  const isWinAbs = /^[a-zA-Z]:[\\/]/.test(candidate) || candidate.startsWith('\\\\');
+  if (isWinAbs && !winMode) {
+    return undefined;
+  }
+  const abs = (p.isAbsolute(candidate) || isWinAbs)
+    ? p.resolve(candidate)
+    : p.resolve(root, winMode ? candidate.replace(/\//g, '\\') : candidate.replace(/\\/g, '/'));
+  if (!winMode && !isInsideWorkspace(root, abs)) {
+    return undefined;
+  }
+  const rawRel = p.relative(root, abs);
+  const rel = rawRel.replace(/\\/g, '/');
+  if (
+    !rel
+    || rel === '.'
+    || rel === '..'
+    || rel.startsWith('../')
+    || p.isAbsolute(rawRel)
+    || /^[a-zA-Z]:/.test(rel)
+    || rel.startsWith('//')
+  ) {
+    return undefined;
+  }
+  return { abs, rel };
+}
+
 export async function collectWorkspaceCodeFiles(
   workspaceRoot: string,
   options: {
@@ -183,21 +221,11 @@ export async function collectWorkspaceCodeFiles(
     if (picked.length >= limit) {
       return;
     }
-    const isWinAbs = /^[a-zA-Z]:[\\/]/.test(candidate) || candidate.startsWith('\\\\');
-    const abs = (path.isAbsolute(candidate) || isWinAbs)
-      ? path.resolve(candidate)
-      : path.resolve(root, candidate.replace(/\\/g, '/'));
-    if (isWinAbs && !path.isAbsolute(candidate)) {
-      // Cross-drive or Windows absolute path passed on POSIX test runner cannot be inside a POSIX root.
+    const resolved = resolveWorkspaceUploadRelative(root, candidate);
+    if (!resolved || seen.has(seenKey(resolved.rel))) {
       return;
     }
-    if (!isInsideWorkspace(root, abs)) {
-      return;
-    }
-    const rel = toPosixRelative(root, abs);
-    if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel) || /^[a-zA-Z]:/.test(rel) || seen.has(seenKey(rel))) {
-      return;
-    }
+    const { abs, rel } = resolved;
     const segments = rel.split('/');
     if (segments.some((seg) => isIgnoredUploadDir(seg))) {
       return;
