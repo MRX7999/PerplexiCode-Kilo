@@ -104,6 +104,13 @@ function clipLine(text: string, maxLen = 180): string {
   return `${oneLine.slice(0, Math.max(20, maxLen - 3)).trimEnd()}...`;
 }
 
+function extractModifiedPathKey(item: string): string {
+  // Preserve Windows drive letters like `C:\Users\dev\app.ts: modified` instead of splitting at `C:`.
+  const sepIdx = item.indexOf(': ');
+  const rawPath = (sepIdx > 0 ? item.slice(0, sepIdx) : item).trim();
+  return rawPath.replace(/\\/g, '/');
+}
+
 function extractStructuredSections(
   headMessages: readonly ApiMessage[],
   todos?: readonly TodoItem[]
@@ -136,28 +143,28 @@ function extractStructuredSections(
 
     // Carry forward facts from any earlier compacted_context block
     if (content.includes('<compacted_context')) {
-      const prevModified = /## (?:Modified files|Изменённые файлы)\n([\s\S]*?)(?=\n## |\n<\/compacted_context>|$)/.exec(content);
+      const prevModified = /## (?:Modified files|Изменённые файлы)\r?\n([\s\S]*?)(?=\r?\n## |\r?\n<\/compacted_context>|$)/.exec(content);
       if (prevModified) {
-        for (const raw of prevModified[1].split('\n')) {
+        for (const raw of prevModified[1].split(/\r?\n/)) {
           const item = raw.replace(/^-\s*/, '').trim();
           if (item && item !== '(no modified files)' && item !== '(нет изменённых файлов)') {
-            const pathKey = item.split(':')[0].trim();
+            const pathKey = extractModifiedPathKey(item);
             modifiedMap.set(pathKey, item);
           }
         }
       }
-      const prevHyp = /## (?:Verified hypotheses|Проверенные гипотезы)\n([\s\S]*?)(?=\n## |\n<\/compacted_context>|$)/.exec(content);
+      const prevHyp = /## (?:Verified hypotheses|Проверенные гипотезы)\r?\n([\s\S]*?)(?=\r?\n## |\r?\n<\/compacted_context>|$)/.exec(content);
       if (prevHyp) {
-        for (const raw of prevHyp[1].split('\n')) {
+        for (const raw of prevHyp[1].split(/\r?\n/)) {
           const item = raw.replace(/^-\s*/, '').trim();
           if (item && item !== '(no verified hypotheses)' && item !== '(нет проверенных гипотез)') {
             addHypothesis(item);
           }
         }
       }
-      const prevCon = /## (?:Constraints|Ограничения)\n([\s\S]*?)(?=\n## |\n<\/compacted_context>|$)/.exec(content);
+      const prevCon = /## (?:Constraints|Ограничения)\r?\n([\s\S]*?)(?=\r?\n## |\r?\n<\/compacted_context>|$)/.exec(content);
       if (prevCon) {
-        for (const raw of prevCon[1].split('\n')) {
+        for (const raw of prevCon[1].split(/\r?\n/)) {
           const item = raw.replace(/^-\s*/, '').trim();
           if (item && item !== '(no explicit constraints recorded)' && item !== '(явных ограничений не зафиксировано)') {
             addConstraint(item);
@@ -179,7 +186,7 @@ function extractStructuredSections(
       let editMatch: RegExpExecArray | null;
       while ((editMatch = editToolRegex.exec(content)) !== null) {
         const toolName = editMatch[1];
-        const filePath = editMatch[2].trim();
+        const filePath = editMatch[2].trim().replace(/\\/g, '/');
         if (filePath && !modifiedMap.has(filePath)) {
           modifiedMap.set(filePath, `${filePath}: ${toolName}`);
         }
@@ -204,7 +211,7 @@ function extractStructuredSections(
       let appMatch: RegExpExecArray | null;
       while ((appMatch = appliedRegex.exec(content)) !== null) {
         const kind = appMatch[1] === 'new file was created' ? 'created' : 'modified';
-        const filePath = appMatch[2].trim();
+        const filePath = appMatch[2].trim().replace(/\\/g, '/');
         const stats = appMatch[3] ? ` ${appMatch[3]}` : '';
         modifiedMap.set(filePath, `${filePath}: ${kind}${stats}`);
       }
