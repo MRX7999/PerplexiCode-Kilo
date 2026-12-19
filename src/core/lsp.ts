@@ -2,7 +2,10 @@ import { ChildProcessWithoutNullStreams, spawn } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { pathToFileURL, fileURLToPath } from 'url';
+import { pathToFileURL } from 'url';
+import { isWindows } from './platform';
+import { fileUriToPath, lspUriKey } from './winCore';
+import { mergeSpawnEnv, windowsSpawnSpec } from './winSpawn';
 import { LspOperation, LspQueryRequest, resolveWorkspacePath, toPosixRelative } from '../agent/tools';
 
 export type { LspOperation, LspQueryRequest };
@@ -219,6 +222,8 @@ class StdioLspClient {
   private readonly openedVersions = new Map<string, { version: number; text: string }>();
   private readonly publishedDiagnostics = new Map<string, LspDiagnosticItem[]>();
   private readonly diagnosticWaiters = new Map<string, Array<() => void>>();
+  /** 4.5: lspUriKey(uri) -> the URI we sent, so `file:///c%3A/...` from the server matches `file:///C:/...`. */
+  private readonly sentUris = new Map<string, string>();
   private initPromise?: Promise<void>;
   private closed = false;
 
@@ -244,10 +249,18 @@ class StdioLspClient {
   }
 
   private async _startAndInitialize(): Promise<void> {
-    const child = spawn(this.config.command, this.config.args, {
+    // 4.5: on Windows most language servers are npm `.cmd` shims (typescript-language-server.cmd,
+    // pyright-langserver.cmd) that spawn() cannot start directly (ENOENT, or EINVAL since Node
+    // 18.20.2 / 20.12.2); resolve them through PATH/PATHEXT and run them via cmd.exe.
+    const spec = isWindows()
+      ? windowsSpawnSpec(this.config.command, this.config.args, mergeSpawnEnv(process.env, this.config.env || {}), this.cwd)
+      : { command: this.config.command, args: this.config.args, env: { ...process.env, ...(this.config.env || {}) }, windowsVerbatimArguments: false };
+    const child = spawn(spec.command, spec.args, {
       cwd: this.cwd,
-      env: { ...process.env, ...(this.config.env || {}) },
+      env: spec.env,
       stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      windowsVerbatimArguments: spec.windowsVerbatimArguments,
     });
     this.child = child;
     let stderrTail = '';
@@ -293,6 +306,7 @@ class StdioLspClient {
   async syncDocument(absPath: string): Promise<string> {
     await this.ensureInitialized();
     const uri = pathToFileURL(absPath).toString();
+    this.sentUris.set(lspUriKey(uri), uri);
     const text = await fs.promises.readFile(absPath, 'utf8');
     const ext = normalizeExt(path.extname(absPath));
     const languageId =
@@ -470,7 +484,8 @@ class StdioLspClient {
     // Notification
     if (msg.id === undefined && typeof msg.method === 'string') {
       if (msg.method === 'textDocument/publishDiagnostics' && typeof msg.params?.uri === 'string') {
-        const uri = msg.params.uri as string;
+        const rawUri = msg.params.uri as string;
+        const uri = this.sentUris.get(lspUriKey(rawUri)) ?? rawUri;
         const items = Array.isArray(msg.params.diagnostics) ? (msg.params.diagnostics as LspDiagnosticItem[]) : [];
         this.publishedDiagnostics.set(uri, items);
         const waiters = this.diagnosticWaiters.get(uri);
@@ -620,7 +635,7 @@ export class LspManager {
           if (relevant.length === 0) continue;
           let fsPath = uri;
           try {
-            fsPath = toPosixRelative(this.cwd, fileURLToPath(uri));
+            fsPath = toPosixRelative(this.cwd, fileUriToPath(uri));
           } catch {
             // keep uri
           }
@@ -696,14 +711,14 @@ export class LspManager {
         let targetAbs = loc.uri;
         let rel = loc.uri;
         try {
-          targetAbs = fileURLToPath(loc.uri);
+          targetAbs = fileUriToPath(loc.uri);
           rel = toPosixRelative(this.cwd, targetAbs);
         } catch {
           // non-file URI
         }
         const ln = (loc.range?.start?.line ?? 0) + 1;
         const col = (loc.range?.start?.character ?? 0) + 1;
-        const preview = targetAbs.startsWith('/') || /^[a-zA-Z]:\\/.test(targetAbs)
+        const preview = targetAbs.startsWith('/') || /^[a-zA-Z]:\\/.test(targetAbs) || targetAbs.startsWith('\\\\')
           ? readLinePreview(targetAbs, loc.range?.start?.line ?? 0)
           : '';
         return `- ${rel}:${ln}:${col}${preview ? ` — \`${preview}\`` : ''}`;
@@ -724,14 +739,14 @@ export class LspManager {
         let targetAbs = loc.uri;
         let rel = loc.uri;
         try {
-          targetAbs = fileURLToPath(loc.uri);
+          targetAbs = fileUriToPath(loc.uri);
           rel = toPosixRelative(this.cwd, targetAbs);
         } catch {
           // non-file URI
         }
         const ln = (loc.range?.start?.line ?? 0) + 1;
         const col = (loc.range?.start?.character ?? 0) + 1;
-        const preview = targetAbs.startsWith('/') || /^[a-zA-Z]:\\/.test(targetAbs)
+        const preview = targetAbs.startsWith('/') || /^[a-zA-Z]:\\/.test(targetAbs) || targetAbs.startsWith('\\\\')
           ? readLinePreview(targetAbs, loc.range?.start?.line ?? 0)
           : '';
         return `- ${rel}:${ln}:${col}${preview ? ` — \`${preview}\`` : ''}`;

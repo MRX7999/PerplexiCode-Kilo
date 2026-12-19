@@ -1,7 +1,10 @@
 import * as cp from 'child_process';
 import * as path from 'path';
 import { resolveWorkspacePath } from '../agent/tools';
+import { decodeConsoleOutput, findGitBash, getEnvValue, killProcessTree, mergeEnv, shellEnvAdditions, shellSpawnSpec, ShellInfo } from '../agent/winShell';
+import { isWindows, windowsCompat } from './platform';
 import { HookEvent, HookMatcher } from './settings';
+import { normalizeHookPath } from './winCore';
 import { CLAUDE_TOOL_NAMES, claudeToolName, GateToolCall, PermissionDecision, PermissionMode } from './types';
 
 /**
@@ -53,35 +56,112 @@ export interface HookDecision {
 
 export type HookRunner = (command: string, input: string, options: { cwd: string; timeoutMs: number; env: NodeJS.ProcessEnv }) => Promise<HookRunResult>;
 
+export interface HookSpawnSpec {
+  file: string;
+  args: string[];
+  windowsVerbatimArguments: boolean;
+  env: NodeJS.ProcessEnv;
+  /** Appended to stderr of a failed hook (non-blocking errors only) to explain the Windows setup. */
+  hint?: string;
+}
+
+export const HOOK_NO_GIT_BASH_HINT = '[pcode] This hook ran in cmd.exe because Git Bash was not found. Claude Code compatible hook commands are sh scripts: install Git for Windows (https://git-scm.com/download/win) or set PCODE_WINDOWS_SHELL to its bash.exe.';
+
+/**
+ * How a hook command is started.
+ *   POSIX                       /bin/sh -c (unchanged)
+ *   Windows, compat on + bash   Git Bash `bash.exe -c`, because hook commands are sh scripts
+ *   Windows otherwise           cmd.exe /d /s /c "command" with verbatim arguments (4.4 shell; the 4.4
+ *                               quoting broke every command containing double quotes)
+ */
+export function hookSpawnSpec(command: string, env: NodeJS.ProcessEnv, findBash: (env: NodeJS.ProcessEnv) => string | undefined = findGitBash): HookSpawnSpec {
+  if (!isWindows()) {
+    return { file: '/bin/sh', args: ['-c', command], windowsVerbatimArguments: false, env };
+  }
+  const merged = mergeEnv(env);
+  if (windowsCompat()) {
+    const bash = findBash(merged);
+    if (bash) {
+      const shell: ShellInfo = { kind: 'bash', path: bash, label: 'Git Bash (bash)' };
+      // No chcp here: hooks share pcode's console and must not change its code page.
+      const spec = shellSpawnSpec(shell, command, false);
+      return { file: spec.file, args: spec.args, windowsVerbatimArguments: spec.windowsVerbatimArguments, env: mergeEnv(merged, shellEnvAdditions(shell, merged)) };
+    }
+  }
+  const comspec = getEnvValue(merged, 'ComSpec') || 'cmd.exe';
+  return {
+    file: comspec,
+    args: ['/d', '/s', '/c', `"${command}"`],
+    windowsVerbatimArguments: true,
+    env: merged,
+    hint: windowsCompat() ? HOOK_NO_GIT_BASH_HINT : undefined,
+  };
+}
+
 export const defaultHookRunner: HookRunner = (command, input, options) => new Promise((resolve) => {
   const startedAt = Date.now();
-  const isWindows = process.platform === 'win32';
-  const child = cp.spawn(isWindows ? (process.env.COMSPEC || 'cmd.exe') : '/bin/sh', isWindows ? ['/d', '/s', '/c', command] : ['-c', command], {
-    cwd: options.cwd,
-    env: options.env,
-    windowsHide: true,
-  });
-  let stdout = '';
-  let stderr = '';
+  const spec = hookSpawnSpec(command, options.env);
+  const windows = isWindows();
+  let child: cp.ChildProcessWithoutNullStreams;
+  try {
+    child = cp.spawn(spec.file, spec.args, {
+      cwd: options.cwd,
+      env: spec.env,
+      windowsHide: true,
+      windowsVerbatimArguments: spec.windowsVerbatimArguments,
+    });
+  } catch (error) {
+    resolve({ command, exitCode: null, stdout: '', stderr: (error as Error).message, timedOut: false, durationMs: Date.now() - startedAt });
+    return;
+  }
+  // Collect bytes and decode once: per-chunk toString() broke multi-byte characters at chunk borders.
+  const out: Buffer[] = [];
+  const err: Buffer[] = [];
+  let outBytes = 0;
+  let errBytes = 0;
   let timedOut = false;
+  let finished = false;
+  let graceTimer: NodeJS.Timeout | undefined;
+  const decode = (chunks: Buffer[]) => {
+    const bytes = Buffer.concat(chunks);
+    return windowsCompat() ? decodeConsoleOutput(bytes) : bytes.toString('utf8');
+  };
+  const finish = (exitCode: number | null, extraStderr?: string) => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(timer);
+    if (graceTimer) clearTimeout(graceTimer);
+    let stderr = decode(err);
+    if (extraStderr && !stderr) stderr = extraStderr;
+    const code = timedOut ? null : exitCode;
+    if (spec.hint && code !== 0 && code !== 2) {
+      stderr = stderr ? `${stderr.replace(/\s+$/, '')}\n${spec.hint}` : spec.hint;
+    }
+    resolve({ command, exitCode: code, stdout: decode(out), stderr, timedOut, durationMs: Date.now() - startedAt });
+  };
   const timer = setTimeout(() => {
     timedOut = true;
-    child.kill('SIGKILL');
+    if (windows) {
+      // SIGKILL only ends cmd.exe / bash.exe; the hook's own children kept the pipes open and 'close'
+      // never fired, so the session hung. Kill the tree, and stop waiting for the pipes after a grace period.
+      killProcessTree(child);
+      graceTimer = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        finish(null);
+      }, 2000);
+    } else {
+      child.kill('SIGKILL');
+    }
   }, options.timeoutMs);
   child.stdout.on('data', (chunk: Buffer) => {
-    if (stdout.length < 1_000_000) stdout += chunk.toString();
+    if (outBytes < 1_000_000) { out.push(chunk); outBytes += chunk.length; }
   });
   child.stderr.on('data', (chunk: Buffer) => {
-    if (stderr.length < 1_000_000) stderr += chunk.toString();
+    if (errBytes < 1_000_000) { err.push(chunk); errBytes += chunk.length; }
   });
-  child.on('error', (error) => {
-    clearTimeout(timer);
-    resolve({ command, exitCode: null, stdout, stderr: stderr || error.message, timedOut, durationMs: Date.now() - startedAt });
-  });
-  child.on('close', (code) => {
-    clearTimeout(timer);
-    resolve({ command, exitCode: timedOut ? null : code, stdout, stderr, timedOut, durationMs: Date.now() - startedAt });
-  });
+  child.on('error', (error) => finish(null, error.message));
+  child.on('close', (code) => finish(code));
   child.stdin.on('error', () => undefined);
   child.stdin.end(input);
 });
@@ -265,14 +345,14 @@ export class HookEngine {
         if (stdout && (event === 'UserPromptSubmit' || event === 'SessionStart')) {
           contexts.push(stdout);
         } else if (stdout && event === 'WorktreeCreate' && !stdout.includes('\n')) {
-          decision.worktreePath = stdout;
+          decision.worktreePath = normalizeHookPath(stdout);
         }
         continue;
       }
       if (event === 'WorktreeCreate') {
         const customWt = (json.worktreePath ?? json.worktree_path ?? (json.hookSpecificOutput as Record<string, unknown> | undefined)?.worktreePath) as unknown;
         if (typeof customWt === 'string' && customWt.trim()) {
-          decision.worktreePath = customWt.trim();
+          decision.worktreePath = normalizeHookPath(customWt.trim());
         }
       }
       if (json.continue === false) {

@@ -1,3 +1,4 @@
+import { windowsCompat } from './platform';
 import { CoreEvent, VerificationStatus } from './types';
 
 /**
@@ -13,7 +14,19 @@ import { CoreEvent, VerificationStatus } from './types';
 export const CHECK_COMMAND = /(^|[\s;&|(])((npm|pnpm|yarn|bun)\s+(run\s+)?(test|lint|build|check|typecheck|type-check|verify)\b|npx\s+(tsc|vitest|jest|eslint|mocha|playwright)\b|tsc\b|vitest\b|jest\b|mocha\b|pytest\b|python3?\s+-m\s+(pytest|unittest|mypy|ruff)\b|ruff\b|mypy\b|flake8\b|go\s+(test|vet|build)\b|cargo\s+(test|check|clippy|build)\b|make\s+(test|check|lint)\b|ctest\b|swift\s+(test|build)\b|xcodebuild\b.*\btest\b|gradle\w*\s+(test|check|build)\b|mvn\s+(test|verify)\b|dotnet\s+(test|build)\b|phpunit\b|rspec\b|shellcheck\b|node\s+--test\b|terraform\s+validate\b|xray\s+(run\s+)?-test\b|nginx\s+-t\b|sshd\s+-t\b|caddy\s+validate\b)/;
 
 export function isCheckCommand(command: string): boolean {
-  return CHECK_COMMAND.test(command.trim());
+  const trimmed = command.trim();
+  if (CHECK_COMMAND.test(trimmed)) return true;
+  // 4.5 (Windows compatibility layer): `npm.cmd test`, `npx.cmd tsc`, `.\\gradlew.bat test`,
+  // `pytest.exe`, `py -3 -m pytest` are the same checks under their Windows spelling.
+  return windowsCompat() && CHECK_COMMAND.test(windowsCheckSpelling(trimmed));
+}
+
+/** Rewrites Windows spellings of check commands to the POSIX form CHECK_COMMAND knows. */
+export function windowsCheckSpelling(command: string): string {
+  return command
+    .replace(/(^|[\s;&|(])\.[\\/](?=[\w-])/g, '$1')
+    .replace(/(^|[\s;&|(])([\w.-]+)\.(cmd|exe|bat|ps1)(?=\s|$|[;&|)])/gi, (_m, pre: string, bin: string) => `${pre}${bin}`)
+    .replace(/(^|[\s;&|(])py(?:\s+-[23](?:\.\d+)?)?\s+-m\s+/g, '$1python -m ');
 }
 
 export interface VerificationReport {

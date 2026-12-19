@@ -80,6 +80,9 @@ import {
   WorktreeHookBlockedError,
 } from '../core/worktree';
 import { browserLogin } from './browserLogin';
+import { samePath, stripBom } from '../core/winCore';
+import { isWindows, windowsCompat, windowsCompatSource } from '../core/platform';
+import { activeShell, findGitBash } from '../agent/winShell';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const VERSION: string = (() => {
@@ -665,14 +668,28 @@ function agentSettings(options: CliOptions): AgentSettings {
   };
 }
 
+/** 4.5: How `pcode` opens an http(s) URL on Windows without cmd.exe parsing it; undefined for other schemes. */
+export function windowsBrowserOpenCommand(url: string): { command: string; args: string[] } | undefined {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return undefined;
+  return { command: 'rundll32.exe', args: ['url.dll,FileProtocolHandler', parsed.toString()] };
+}
+
 function trustedFile(): string {
   return path.join(perplexicodeHome(), 'trusted.json');
 }
 
 export function isTrusted(cwd: string): boolean {
   try {
-    const list = JSON.parse(fs.readFileSync(trustedFile(), 'utf8'));
-    return Array.isArray(list) && list.includes(path.resolve(cwd));
+    const list = JSON.parse(stripBom(fs.readFileSync(trustedFile(), 'utf8')));
+    // 4.5: Windows paths are case-insensitive; VS Code terminals often start in `c:\\...` while the
+    // folder was trusted as `C:\\...`, so hooks and MCP servers were reported untrusted again.
+    return Array.isArray(list) && list.some((entry) => typeof entry === 'string' && samePath(entry, cwd));
   } catch {
     return false;
   }
@@ -681,11 +698,12 @@ export function isTrusted(cwd: string): boolean {
 function trust(cwd: string): void {
   let list: string[] = [];
   try {
-    list = JSON.parse(fs.readFileSync(trustedFile(), 'utf8'));
+    list = JSON.parse(stripBom(fs.readFileSync(trustedFile(), 'utf8')));
+    if (!Array.isArray(list)) list = [];
   } catch {
     list = [];
   }
-  if (!list.includes(path.resolve(cwd))) list.push(path.resolve(cwd));
+  if (!list.some((entry) => typeof entry === 'string' && samePath(entry, cwd))) list.push(path.resolve(cwd));
   fs.mkdirSync(perplexicodeHome(), { recursive: true, mode: 0o700 });
   fs.writeFileSync(trustedFile(), JSON.stringify(list, null, 2), { mode: 0o600 });
 }
@@ -1952,7 +1970,10 @@ async function cmdMcp(options: CliOptions): Promise<number> {
               if (process.platform === 'darwin') {
                 spawnSync('open', [authUrl], { stdio: 'ignore' });
               } else if (process.platform === 'win32') {
-                spawnSync('cmd', ['/c', 'start', '', authUrl], { stdio: 'ignore' });
+                // 4.5: `cmd /c start` cut the URL at the first `&` (state, code_challenge lost) and let
+                // cmd interpret the rest. url.dll receives the URL verbatim; only http(s) is opened.
+                const opener = windowsBrowserOpenCommand(authUrl);
+                if (opener) spawnSync(opener.command, opener.args, { stdio: 'ignore', windowsHide: true });
               } else {
                 spawnSync('xdg-open', [authUrl], { stdio: 'ignore' });
               }
@@ -2441,7 +2462,21 @@ async function cmdDoctor(options: CliOptions): Promise<number> {
   for (const server of mcpServers) out(dim(`    ${server.scope.padEnd(7)} ${server.name} ← ${server.sourceFile}`));
   ok(true, `subagents: ${loadSubagents(options.cwd).length} · skills: ${loadSkills(options.cwd).length}`);
   ok(true, `sessions: ${sessionsDir()} (${listSessions({ workspace: options.cwd }).length} for this folder)`);
-  ok(os.platform() !== 'win32' || has('sh'), `shell: ${process.platform === 'win32' ? 'cmd/PowerShell (hooks need sh)' : '/bin/sh'}`);
+  if (isWindows()) {
+    // 4.5: report the experimental Windows compatibility layer and which shells commands and hooks use.
+    const compatOn = windowsCompatSetting();
+    ok(true, `Windows compatibility (experimental): ${compatOn ? 'on' : 'off'} (source: ${windowsCompatSource()})`);
+    const shell = activeShell();
+    ok(true, `shell for commands: ${shell.label} (${shell.path})`);
+    const bash = findGitBash();
+    if (windowsCompat()) {
+      ok(Boolean(bash), `hooks: ${bash ? `Git Bash ${bash}` : 'cmd.exe — Git Bash not found, sh hook scripts will fail (install Git for Windows)'}`);
+    } else {
+      ok(!projectDefinesHooks(options.cwd), 'hooks: cmd.exe (compatibility layer off; sh hook scripts need it on and Git Bash)');
+    }
+  } else {
+    ok(true, 'shell: /bin/sh');
+  }
   return 0;
 }
 
