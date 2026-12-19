@@ -14,8 +14,9 @@ import {
   resolveIpcPath,
   samePath,
   stripBom,
+  bashifyWindowsPaths,
 } from '../src/core/winCore';
-import { defaultHookRunner, HOOK_NO_GIT_BASH_HINT, HookEngine, HookRunResult, hookSpawnSpec } from '../src/core/hooks';
+import { defaultHookRunner, HOOK_COMMAND_ENV, HOOK_NO_GIT_BASH_HINT, HookEngine, HookRunResult, findHookBash, hookSpawnSpec } from '../src/core/hooks';
 import { enforceWorktreeCommandIsolation, windowsRawSegments } from '../src/core/worktree';
 import { isCheckCommand, windowsCheckSpelling } from '../src/core/verification';
 import { loadMemory } from '../src/core/agents';
@@ -81,6 +82,7 @@ test('4.5 (core): LSP file URIs from Windows language servers map back to paths 
 test('4.5 (core): pcode serve maps socket paths to named pipes on Windows (compat) and fails clearly otherwise', () => {
   if (!realWindows) {
     assert.equal(resolveIpcPath('/tmp/x/serve.sock'), '/tmp/x/serve.sock');
+    assert.equal(resolveIpcPath('srv.sock'), 'srv.sock', 'relative POSIX client endpoints stay relative (4.4)');
   }
   asWindows(true, () => {
     const pipe = resolveIpcPath('C:\\Users\\me\\.perplexicode\\serve.sock');
@@ -135,8 +137,12 @@ test('4.5 (core): hook spawn spec — /bin/sh on POSIX, Git Bash with compat on 
   asWindows(true, () => {
     const spec = hookSpawnSpec('"$CLAUDE_PROJECT_DIR"/.claude/hooks/check.sh', env, () => bash);
     assert.equal(spec.file, bash);
-    assert.deepEqual(spec.args, ['-c', '"$CLAUDE_PROJECT_DIR"/.claude/hooks/check.sh']);
+    // The command goes through an env var: MSYS re-parses argv (quotes, backslashes, globs).
+    assert.deepEqual(spec.args, ['-c', `eval "$${HOOK_COMMAND_ENV}"`]);
+    assert.equal(spec.env[HOOK_COMMAND_ENV], '"$CLAUDE_PROJECT_DIR"/.claude/hooks/check.sh');
     assert.equal(spec.windowsVerbatimArguments, false);
+    const byPath = hookSpawnSpec('C:\\Users\\me\\AppData\\Local\\Temp\\x/stop.sh --flag "C:\\keep me"\r\n', env, () => bash);
+    assert.equal(byPath.env[HOOK_COMMAND_ENV], 'C:/Users/me/AppData/Local/Temp/x/stop.sh --flag "C:\\keep me"\n');
     assert.equal(spec.env.CHERE_INVOKING, '1');
     assert.equal(spec.hint, undefined);
     const noBash = hookSpawnSpec('node "my hook.js"', env, () => undefined);
@@ -195,6 +201,63 @@ test('4.5 (core): default hook runner keeps the stdin JSON / exit 2 contract and
     assert.equal(res.stderr, 'blocked: Bash');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('4.5 (core): Windows paths in Git Bash hook commands keep their separators; quoted text is untouched', () => {
+  assert.equal(bashifyWindowsPaths('C:\\a\\b.sh'), 'C:/a/b.sh');
+  assert.equal(bashifyWindowsPaths('D:\\a\\x/stop.sh arg'), 'D:/a/x/stop.sh arg');
+  assert.equal(bashifyWindowsPaths('node C:\\h\\x.js > C:\\log.txt; echo ok'), 'node C:/h/x.js > C:/log.txt; echo ok');
+  assert.equal(bashifyWindowsPaths('\\\\srv\\share\\h.sh'), '//srv/share/h.sh');
+  assert.equal(bashifyWindowsPaths(`printf '%s' '{"p":"C:\\\\x"}' "C:\\y"`), `printf '%s' '{"p":"C:\\\\x"}' "C:\\y"`);
+  assert.equal(bashifyWindowsPaths('echo a\\ b; x=C:\\t'), 'echo a\\ b; x=C:/t');
+  assert.equal(bashifyWindowsPaths('"$CLAUDE_PROJECT_DIR"/h.sh'), '"$CLAUDE_PROJECT_DIR"/h.sh');
+});
+
+test('4.5 (core): real hook runs — script by absolute path (exit 2 + stdin), inline printf JSON with a Windows path', { skip: realWindows && !findGitBash(process.env) ? 'Git Bash not installed' : false }, async () => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pcode-45-hookreal-')));
+  if (realWindows) setWindowsCompat(true);
+  try {
+    // Same shapes as core.test (guard.sh / stop.sh run by native path) and release-3.7 F19.
+    const guard = path.join(dir, 'guard.sh');
+    fs.writeFileSync(guard, `#!/bin/sh\ninput=$(cat)\necho "$input" > "${dir}/last-input.json"\ncase "$input" in\n  *"rm -rf"*) echo "rm -rf is blocked by policy" >&2; exit 2;;\nesac\nexit 0\n`, { mode: 0o755 });
+    const diag = (label: string, command: string, res: HookRunResult) =>
+      `${label}: command=${JSON.stringify(command)} spec=${JSON.stringify(hookSpawnSpec(command, process.env).args)} exit=${res.exitCode} timedOut=${res.timedOut} stdout=${JSON.stringify(res.stdout)} stderr=${JSON.stringify(res.stderr)}`;
+    for (const command of [guard, `${dir}/guard.sh`]) {
+      const res = await defaultHookRunner(command, JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'rm -rf /' } }), { cwd: dir, timeoutMs: 30_000, env: process.env });
+      assert.equal(res.exitCode, 2, diag('guard', command, res));
+      assert.match(res.stderr, /blocked by policy/, diag('guard', command, res));
+      assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'last-input.json'), 'utf8')).tool_name, 'Bash');
+    }
+    const log = path.join(dir, 'log.jsonl');
+    const custom = path.join(dir, 'custom wt');
+    const command = `cat >> "${log}"; echo "" >> "${log}"; printf '%s\\n' '{"worktreePath": ${JSON.stringify(custom)}}'`;
+    const res = await defaultHookRunner(command, '{"hook_event_name":"WorktreeCreate"}', { cwd: dir, timeoutMs: 30_000, env: process.env });
+    assert.equal(res.exitCode, 0, diag('printf', command, res));
+    assert.equal(JSON.parse(res.stdout.trim().replace(/\\n$/, '')).worktreePath, custom, diag('printf', command, res));
+    assert.match(fs.readFileSync(log, 'utf8'), /WorktreeCreate/);
+  } finally {
+    if (realWindows) setWindowsCompat(undefined);
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+test('4.5 (core): PCODE_WINDOWS_SHELL pointing at a bash.exe is used for hooks (as the no-Git-Bash hint says)', () => {
+  const portable = 'D:\\Portable\\Git\\bin\\bash.exe';
+  assert.equal(findHookBash({ PCODE_WINDOWS_SHELL: `"${portable}"` }, (f) => f === portable), portable);
+  assert.notEqual(findHookBash({ PCODE_WINDOWS_SHELL: 'D:\\tools\\pwsh.exe', Path: '' }, () => false), 'D:\\tools\\pwsh.exe');
+});
+
+test('4.5 (core): hook output keeps the 4.4 limit in characters (600k Cyrillic JSON is not truncated)', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcode-45-hookbig-'));
+  try {
+    const script = path.join(dir, 'big.cjs');
+    fs.writeFileSync(script, "process.stdin.resume(); process.stdin.on('end', () => process.stdout.write(JSON.stringify({ reason: 'ж'.repeat(600000) })));");
+    const res = await defaultHookRunner(`node "${script.replace(/\\/g, '/')}"`, '{}', { cwd: dir, timeoutMs: 30_000, env: process.env });
+    assert.equal(res.exitCode, 0, res.stderr);
+    assert.equal((JSON.parse(res.stdout) as { reason: string }).reason.length, 600000);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 });
 

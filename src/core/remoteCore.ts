@@ -693,7 +693,7 @@ export async function startRemoteCoreServer(options: RemoteCoreServerOptions): P
 
   // 4.5: Node on Windows can only listen on named pipes; resolveIpcPath maps a file path to a pipe
   // (compat layer) or fails with a clear message instead of `listen EACCES`.
-  const ipcPath = options.socketPath ? resolveIpcPath(options.socketPath) : undefined;
+  const ipcPath = options.socketPath ? (isWindows() ? resolveIpcPath(options.socketPath) : path.resolve(options.socketPath)) : undefined;
   const ipcIsPipe = ipcPath !== undefined && isWindows() && isNamedPipePath(ipcPath);
   if (options.socketPath && ipcPath) {
     const sockPath = ipcPath;
