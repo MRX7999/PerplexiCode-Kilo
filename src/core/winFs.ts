@@ -25,9 +25,10 @@ function sleepSyncMs(ms: number): void {
   if (ms <= 0) {
     return;
   }
-  const end = Date.now() + ms;
-  while (Date.now() < end) {
-    // Brief bounded spin for synchronous snapshot retry on Windows file lock contention.
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    // Fallback if SharedArrayBuffer/Atomics.wait is unavailable in the host runtime.
   }
 }
 

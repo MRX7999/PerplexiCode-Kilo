@@ -6,7 +6,7 @@ import { test } from 'node:test';
 
 import { applyDiff, parseDiffBlocks } from '../src/agent/diffEngine';
 import { extractStreamingQuickEditCode, QuickEditStreamAssembler } from '../src/agent/inlineQuickEdit';
-import { hashWorkspaceRoot, isSecretUploadPath, loadProjectSyncState, saveProjectSyncState } from '../src/agent/projectSync';
+import { collectWorkspaceCodeFiles, hashWorkspaceRoot, isSecretUploadPath, loadProjectSyncState, saveProjectSyncState } from '../src/agent/projectSync';
 import { buildRepoMap, extractSymbolsAndImports } from '../src/agent/repoMap';
 import { AgentTask, type CompletionProvider } from '../src/agent/task';
 import { TaskStore } from '../src/agent/taskStore';
@@ -316,6 +316,23 @@ test('4.5 (files): projectSync secret filter, Windows workspace hash, and atomic
         fs.readdirSync(path.join(dir, '.perplexicode')).filter((f) => f.endsWith('.tmp')),
         [],
       );
+
+      // Ensure collectWorkspaceCodeFiles rejects cross-drive / outside-workspace openTabs.
+      const outside = makeTempDir('pcode-projsync-outside-');
+      try {
+        const insideFile = path.join(dir, 'src', 'index.ts');
+        const outsideFile = path.join(outside, 'notes.ts');
+        fs.mkdirSync(path.dirname(insideFile), { recursive: true });
+        fs.writeFileSync(insideFile, 'export const inside = 1;\n', 'utf8');
+        fs.writeFileSync(outsideFile, 'export const secret = 2;\n', 'utf8');
+        const picked = await collectWorkspaceCodeFiles(dir, {
+          openTabs: ['D:\\private\\notes.ts', '\\\\server\\share\\notes.ts', outsideFile, insideFile],
+          maxFiles: 10,
+        });
+        assert.deepEqual(picked, ['src/index.ts']);
+      } finally {
+        fs.rmSync(outside, { recursive: true, force: true });
+      }
     });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
