@@ -214,7 +214,7 @@ test('4.5 (core): Windows paths in Git Bash hook commands keep their separators;
   assert.equal(bashifyWindowsPaths('"$CLAUDE_PROJECT_DIR"/h.sh'), '"$CLAUDE_PROJECT_DIR"/h.sh');
 });
 
-test('4.5 (core): real hook runs — script by absolute path (exit 2 + stdin), inline printf JSON with a Windows path', { skip: realWindows && !findGitBash(process.env) ? 'Git Bash not installed' : false }, async () => {
+test('4.5 (core): real hook runs — script by absolute path (exit 2 + stdin), inline printf JSON with a Windows path', { skip: realWindows && !findHookBash(process.env) ? 'Git Bash not installed' : false }, async () => {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pcode-45-hookreal-')));
   if (realWindows) setWindowsCompat(true);
   try {
@@ -305,17 +305,43 @@ test('4.5 (core): worktree command confinement understands cmd / PowerShell spel
         'type ..\\..\\..\\..\\secret.txt',
         'cd ~\\Documents',
         'c^d ..\\..\\..\\..',
+        'cd=..\\..\\..\\..',
+        'cd,..\\..\\..\\..',
+        'Set-Location -Path:..\\..\\..\\..',
+        'npm --prefix=..\\..\\..\\.. test',
+        'tar --directory=..\\..\\..\\.. -xf a.tar',
+        'mklink /D link ..\\..\\..\\..',
+        'mklink /J link ..\\..\\..\\..',
+        'New-Item -ItemType SymbolicLink -Path l -Target ..\\..\\..\\..',
+        'ni -ItemType:Junction l -Value:..\\..\\..\\..',
+        'fsutil hardlink create x ..\\..\\..\\..\\secret.txt',
+        'git PUSH origin main',
+        'type %USERPROFILE%\\secret.txt',
+        'Get-Content $env:USERPROFILE\\secret.txt',
+        'powershell -NoProfile -Command "Set-Location ..\\..\\..\\.."',
+        'cmd /c "cd ..\\..\\..\\.. & dir"',
+        'powershell -EncodedCommand ZABpAHIA',
+        'echo %PATH% & cd ..\\..\\..\\..',
       ];
       for (const command of blocked) {
         const res = enforceWorktreeCommandIsolation({ command, worktreeRoot: wt, mainRepoRoot: repo });
         assert.equal(res.ok, false, `expected blocked on Windows: ${command}`);
       }
-      const allowed = ['cd src', 'cd /d src', 'git status', 'npm.cmd test', 'dir /s', 'cd src && npm test'];
+      const allowed = ['cd src', 'cd /d src', 'git status', 'npm.cmd test', 'dir /s', 'cd src && npm test', 'mklink /D link src', 'npm --prefix=src test', 'New-Item -ItemType Directory -Path build',
+        'echo %PATH%', 'echo $env:PATH', 'git log --format="%h %s" -5', 'powershell -Command "Get-ChildItem"',
+        'pwsh -NoProfile -Command "Get-ChildItem -Recurse src"', 'cmd /c "dir /s /b"'];
       for (const command of allowed) {
         const res = enforceWorktreeCommandIsolation({ command, worktreeRoot: wt, mainRepoRoot: repo });
         assert.equal(res.ok, true, `expected allowed on Windows: ${command}: ${res.reason}`);
       }
     });
+    if (!realWindows) {
+      // --option=value escapes were a confinement gap on every platform.
+      for (const command of ['npm --prefix=../../../.. test', 'tar --directory=../../../.. -xf a.tar']) {
+        assert.equal(enforceWorktreeCommandIsolation({ command, worktreeRoot: wt, mainRepoRoot: repo }).ok, false, command);
+      }
+      assert.equal(enforceWorktreeCommandIsolation({ command: 'npm --prefix=src test', worktreeRoot: wt, mainRepoRoot: repo }).ok, true);
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
