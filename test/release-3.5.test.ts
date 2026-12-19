@@ -118,7 +118,7 @@ class CountingHost implements AgentHost {
     this.commandRunCount += 1;
     this.executedCommands.push(command);
     return new Promise<{ output: string; exitCode: number | null; timedOut?: boolean }>((resolve) => {
-      const child = spawn('/bin/sh', ['-c', command], { cwd });
+      const child = spawn(process.platform === 'win32' ? 'sh' : '/bin/sh', ['-c', command], { cwd });
       let output = '';
       child.stdout.on('data', (chunk: Buffer) => {
         const s = chunk.toString();

@@ -54,7 +54,7 @@ class NodeHost implements AgentHost {
   }
   async runCommand(command: string, cwd: string, options: { signal: AbortSignal; timeoutMs: number; onOutput?: (chunk: string) => void }) {
     return new Promise<{ output: string; exitCode: number | null; timedOut?: boolean }>((resolve) => {
-      const child = spawn('/bin/sh', ['-c', command], { cwd });
+      const child = spawn(process.platform === 'win32' ? 'sh' : '/bin/sh', ['-c', command], { cwd });
       let output = '';
       const onData = (data: Buffer) => {
         output += data.toString();
