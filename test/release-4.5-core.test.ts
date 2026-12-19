@@ -322,6 +322,21 @@ test('4.5 (core): worktree command confinement understands cmd / PowerShell spel
         'cmd /c "cd ..\\..\\..\\.. & dir"',
         'powershell -EncodedCommand ZABpAHIA',
         'echo %PATH% & cd ..\\..\\..\\..',
+        `$env:GIT_DIR="${repo}\\.git"; git log`,
+        `$env:GIT_WORK_TREE = '${repo}'; git status`,
+        `set GIT_DIR=${repo}\\.git& git log`,
+        `set "GIT_DIR=${repo}\\.git" && git log`,
+        "[Environment]::SetEnvironmentVariable('GIT_DIR', 'x'); git log",
+        'for %i in (..\\..\\..\\..) do cd /d %i',
+        'for /d %i in (..\\..\\..\\..\\*) do pushd %i',
+        'for %i in (..\\..\\..\\..\\secret.txt) do type %i',
+        'if exist x cd ..\\..\\..\\..',
+        '[Environment]::CurrentDirectory = "C:\\"',
+        '[IO.Directory]::SetCurrentDirectory("C:\\")',
+        '$d = Set-Location ..\\..\\..\\..',
+        '$cmd = "x"; & $cmd',
+        `npm --prefix=${tmp} test`,
+        `yarn --cwd ${tmp} install`,
       ];
       for (const command of blocked) {
         const res = enforceWorktreeCommandIsolation({ command, worktreeRoot: wt, mainRepoRoot: repo });
@@ -329,7 +344,9 @@ test('4.5 (core): worktree command confinement understands cmd / PowerShell spel
       }
       const allowed = ['cd src', 'cd /d src', 'git status', 'npm.cmd test', 'dir /s', 'cd src && npm test', 'mklink /D link src', 'npm --prefix=src test', 'New-Item -ItemType Directory -Path build',
         'echo %PATH%', 'echo $env:PATH', 'git log --format="%h %s" -5', 'powershell -Command "Get-ChildItem"',
-        'pwsh -NoProfile -Command "Get-ChildItem -Recurse src"', 'cmd /c "dir /s /b"'];
+        'pwsh -NoProfile -Command "Get-ChildItem -Recurse src"', 'cmd /c "dir /s /b"',
+        '$x = 1; Write-Output $x', '$env:DEBUG = "1"; npm test', 'set NODE_ENV=test& npm test', 'if exist src cd src',
+        `$env:GIT_DIR = "${wt}\\.git"; git status`];
       for (const command of allowed) {
         const res = enforceWorktreeCommandIsolation({ command, worktreeRoot: wt, mainRepoRoot: repo });
         assert.equal(res.ok, true, `expected allowed on Windows: ${command}: ${res.reason}`);
@@ -337,7 +354,7 @@ test('4.5 (core): worktree command confinement understands cmd / PowerShell spel
     });
     if (!realWindows) {
       // --option=value escapes were a confinement gap on every platform.
-      for (const command of ['npm --prefix=../../../.. test', 'tar --directory=../../../.. -xf a.tar']) {
+      for (const command of ['npm --prefix=../../../.. test', 'tar --directory=../../../.. -xf a.tar', `make -C ${tmp} all`, `npm --prefix=${tmp} test`]) {
         assert.equal(enforceWorktreeCommandIsolation({ command, worktreeRoot: wt, mainRepoRoot: repo }).ok, false, command);
       }
       assert.equal(enforceWorktreeCommandIsolation({ command: 'npm --prefix=src test', worktreeRoot: wt, mainRepoRoot: repo }).ok, true);

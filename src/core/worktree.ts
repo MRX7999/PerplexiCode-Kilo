@@ -554,7 +554,57 @@ function windowsLinkTarget(bin: string, args: string[]): { link?: string; target
 }
 
 /** shellParser's refusal of cmd / PowerShell syntax it cannot model (see analyzeShellCommand). */
-const WINDOWS_PARSER_REFUSAL = /^Windows shell expansion or nested execution/;
+const WINDOWS_PARSER_REFUSAL = /^(Windows shell expansion or nested execution|Dynamic or globbed command '\$[A-Za-z_{])/;
+/**
+ * Windows raw-pass prelude for one segment: refuses .NET current-directory changes and other GIT_*
+ * environment writes, returns GIT_* values set via `$env:GIT_DIR = ...` / `set GIT_DIR=...` for
+ * checking, and strips cmd control words (`do`, `else`, `if [not] [/i] <condition>`) and a
+ * PowerShell assignment prefix (`$x = <command>`) so the real command word is checked.
+ */
+function windowsRawPrelude(segment: string, tokens: string[]): string | { tokens: string[]; gitEnv: Array<{ name: string; value: string }> } {
+  if (/\[(?:system\.)?(?:environment|io\.directory)\]::\s*(?:currentdirectory|setcurrentdirectory)/i.test(segment)) {
+    return 'Changing the process directory ([Environment]::CurrentDirectory / SetCurrentDirectory) is not allowed in the isolated worktree.';
+  }
+  const gitEnv: Array<{ name: string; value: string }> = [];
+  const gitVarRe = /\bGIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE)\b/i;
+  if (gitVarRe.test(segment)) {
+    const ps = /^\s*\$(?:env:|\{env:)(GIT_(?:DIR|WORK_TREE|COMMON_DIR|INDEX_FILE))\}?\s*=\s*(.*?)\s*$/i.exec(segment);
+    const cmdSet = /^\s*set\s+"?(GIT_(?:DIR|WORK_TREE|COMMON_DIR|INDEX_FILE))=(.*?)"?\s*$/i.exec(segment);
+    const posix = tokens.every((t) => !gitVarRe.test(t) || /^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE)=/.test(t));
+    const m = ps || cmdSet;
+    if (m) {
+      gitEnv.push({ name: m[1].toUpperCase(), value: m[2].replace(/^(["'])(.*)\1$/, '$2') });
+      return { tokens: [], gitEnv };
+    }
+    if (!posix) {
+      return 'Setting or reading GIT_DIR / GIT_WORK_TREE / GIT_COMMON_DIR this way is not allowed in the isolated worktree.';
+    }
+  }
+  let t = tokens.slice();
+  for (let guard = 0; guard < 8 && t.length > 0; guard += 1) {
+    const first = t[0].toLowerCase();
+    if (first === 'do' || first === 'else' || first === '@') { t = t.slice(1); continue; }
+    if (first === 'if') {
+      t = t.slice(1);
+      if (t[0]?.toLowerCase() === '/i') t = t.slice(1);
+      if (t[0]?.toLowerCase() === 'not') t = t.slice(1);
+      const cond = t[0]?.toLowerCase();
+      if (cond === 'exist' || cond === 'defined' || cond === 'errorlevel' || cond === 'cmdextversion') t = t.slice(2);
+      else if (t[1] && /^(==|equ|neq|lss|leq|gtr|geq)$/i.test(t[1])) t = t.slice(3);
+      else t = t.slice(1);
+      continue;
+    }
+    const glued = /^\$[\w:]+(?:\+|-|\*|\/)?=(.*)$/.exec(t[0]);
+    if (glued) { t = glued[1] ? [glued[1], ...t.slice(1)] : t.slice(1); continue; }
+    if (/^\$[\w:]+$/.test(t[0]) && t[1] && /^(\+|-|\*|\/)?=$/.test(t[1])) { t = t.slice(2); continue; }
+    break;
+  }
+  if (t.length > 0 && /^[$&]/.test(t[0])) {
+    return `Running a command from a variable ('${t[0]}') is not allowed in the isolated worktree.`;
+  }
+  return { tokens: t, gitEnv };
+}
+
 /** Commands that only print their arguments: `echo %PATH%` / `echo $env:PATH` touch no path. */
 const WINDOWS_ECHO_COMMANDS = new Set(['echo', 'write-output', 'write-host', 'echo.']);
 
@@ -672,8 +722,23 @@ export function enforceWorktreeCommandIsolation(params: {
   const checkSegments = (segments: string[], raw = false): { ok: boolean; reason?: string } => {
     let effectiveCwd = baseCwdCheck.resolvedPath;
     for (const segment of segments) {
-      const rawTokens = tokenizeSimpleWords(segment, win);
+      let rawTokens = tokenizeSimpleWords(segment, win);
       if (rawTokens.length === 0) continue;
+      if (raw) {
+        const prelude = windowsRawPrelude(segment, rawTokens);
+        if (typeof prelude === 'string') return { ok: false, reason: prelude };
+        for (const gitVar of prelude.gitEnv) {
+          if (WINDOWS_DYNAMIC_PATH.test(gitVar.value) || /%/.test(gitVar.value)) {
+            return { ok: false, reason: `Variable ${gitVar.name} is set from an environment variable in the isolated worktree.` };
+          }
+          const envPathCheck = enforceWorktreePathIsolation(wtReal, path.resolve(effectiveCwd, gitVar.value.replace(/\\/g, '/')));
+          if (!envPathCheck.ok) {
+            return { ok: false, reason: `Variable ${gitVar.name} points outside the isolated worktree: ${gitVar.value}` };
+          }
+        }
+        rawTokens = prelude.tokens;
+        if (rawTokens.length === 0) continue;
+      }
 
       // Strip leading VAR=val assignments and transparent wrappers
       let idx = 0;
@@ -718,14 +783,15 @@ export function enforceWorktreeCommandIsolation(params: {
             .map((arg) => arg.replace(/^[=,;]+/, '').replace(/^-(path|literalpath):/i, ''))
             .filter((arg) => arg && !/^(\/d|-path|-literalpath)$/i.test(arg));
           const target = args[0];
-          if (target && WINDOWS_DYNAMIC_PATH.test(target)) {
+          if (target && (WINDOWS_DYNAMIC_PATH.test(target) || target.includes('%'))) {
             return { ok: false, reason: `'${bin} ${target}' uses an environment variable and is not allowed in the isolated worktree.` };
           }
           bin = bin === 'pushd' || bin === 'push-location' ? 'pushd' : 'cd';
         }
         if (raw) {
           // Arguments whose value is only known at run time (`type %USERPROFILE%\x`, `cat $env:HOME/x`).
-          if (!WINDOWS_ECHO_COMMANDS.has(bin) && args.some((arg) => WINDOWS_DYNAMIC_PATH.test(arg))) {
+          // Also cmd `for` variables: `for %i in (C:\) do type %i\secret`.
+          if (!WINDOWS_ECHO_COMMANDS.has(bin) && args.some((arg) => WINDOWS_DYNAMIC_PATH.test(arg) || /^"?%%?~?[A-Za-z]/.test(arg))) {
             return { ok: false, reason: `'${bin}' with an environment variable in its arguments is not allowed in the isolated worktree.` };
           }
           if (winRawOnly && (bin === 'bash' || bin === 'sh')) {
@@ -874,6 +940,19 @@ export function enforceWorktreeCommandIsolation(params: {
 
       // 4. Generic path-argument check against parent traversal (`..`), `~`, mainRepoRoot, and symlink traversal.
       // 4.5: `--prefix=..\..`, `--dir=../..`: the value of an --option=value argument is checked too.
+      // Options that switch the working directory of the tool (npm --prefix, yarn --cwd, pnpm --dir / -C,
+      // make -C, tar -C / --directory) are confined like git -C, including absolute paths.
+      for (let i = 0; i < args.length; i += 1) {
+        const opt = /^(--prefix|--cwd|--dir|--directory|--chdir|--working-directory)(?:=(.*))?$/.exec(args[i]);
+        const shortC = args[i] === '-C' && /^(make|gmake|tar|bsdtar|npm|pnpm)$/.test(bin);
+        if (!opt && !shortC) continue;
+        const value = opt && opt[2] !== undefined ? opt[2] : args[i + 1];
+        if (!value) continue;
+        const check = enforceWorktreePathIsolation(wtReal, path.resolve(effectiveCwd, value));
+        if (!check.ok) {
+          return { ok: false, reason: `'${bin} ${args[i]}' reaches outside the isolated worktree.` };
+        }
+      }
       const pathArgs = args.map((arg) => (/^--?[A-Za-z][\w-]*=/.test(arg) ? arg.slice(arg.indexOf('=') + 1) : arg));
       for (const rawArg of pathArgs) {
         if (!rawArg || rawArg.startsWith('-') || /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(rawArg)) {
