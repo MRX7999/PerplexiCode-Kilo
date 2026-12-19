@@ -6,7 +6,14 @@ import { test } from 'node:test';
 
 import { applyDiff, parseDiffBlocks } from '../src/agent/diffEngine';
 import { extractStreamingQuickEditCode, QuickEditStreamAssembler } from '../src/agent/inlineQuickEdit';
-import { collectWorkspaceCodeFiles, hashWorkspaceRoot, isSecretUploadPath, loadProjectSyncState, saveProjectSyncState } from '../src/agent/projectSync';
+import {
+  collectWorkspaceCodeFiles,
+  hashWorkspaceRoot,
+  isSecretUploadPath,
+  loadProjectSyncState,
+  resolveWorkspaceUploadRelative,
+  saveProjectSyncState,
+} from '../src/agent/projectSync';
 import { buildRepoMap, extractSymbolsAndImports } from '../src/agent/repoMap';
 import { AgentTask, type CompletionProvider } from '../src/agent/task';
 import { TaskStore } from '../src/agent/taskStore';
@@ -304,11 +311,21 @@ test('4.5 (files): projectSync secret filter, Windows workspace hash, and atomic
     await withWindowsAsync(async () => {
       await saveProjectSyncState(dir, {
         accountId: 'acc-1',
-        workspaceHash: 'abc123',
+        workspaceRoot: dir,
         projectUuid: 'col-1',
         projectTitle: 'MyRepo',
-        files: { 'src/app.ts': { sha256: 'deadbeef', size: 10, uploadedAt: 1 } },
-        updatedAt: 1,
+        createdAt: 1,
+        lastSyncedAt: 1,
+        files: {
+          'src/app.ts': {
+            relPath: 'src/app.ts',
+            sha256: 'deadbeef',
+            size: 10,
+            fileUuid: 'file-uuid-1',
+            s3ObjectUrl: 'https://example.invalid/s3/app.ts',
+            uploadedAt: 1,
+          },
+        },
       });
       const loaded = await loadProjectSyncState(dir);
       assert.equal(loaded?.projectUuid, 'col-1');
@@ -317,7 +334,16 @@ test('4.5 (files): projectSync secret filter, Windows workspace hash, and atomic
         [],
       );
 
-      // Ensure collectWorkspaceCodeFiles rejects cross-drive / outside-workspace openTabs.
+      // Ensure cross-drive / UNC / outside-workspace priorityPaths are rejected
+      // (production path: task.ts getEditorContext -> controller.ts prepareProjectForWorkspace -> syncWorkspaceToProject -> collectWorkspaceCodeFiles -> resolveWorkspaceUploadRelative).
+      assert.equal(resolveWorkspaceUploadRelative('C:\\repo', 'D:\\private\\notes.ts'), undefined);
+      assert.equal(resolveWorkspaceUploadRelative('C:\\repo', '\\\\server\\share\\notes.ts'), undefined);
+      assert.equal(resolveWorkspaceUploadRelative('C:\\repo', 'C:\\repo-other\\a.ts'), undefined);
+      assert.deepEqual(resolveWorkspaceUploadRelative('C:\\repo', 'C:\\repo\\src\\index.ts'), {
+        abs: 'C:\\repo\\src\\index.ts',
+        rel: 'src/index.ts',
+      });
+
       const outside = makeTempDir('pcode-projsync-outside-');
       try {
         const insideFile = path.join(dir, 'src', 'index.ts');
@@ -326,7 +352,7 @@ test('4.5 (files): projectSync secret filter, Windows workspace hash, and atomic
         fs.writeFileSync(insideFile, 'export const inside = 1;\n', 'utf8');
         fs.writeFileSync(outsideFile, 'export const secret = 2;\n', 'utf8');
         const picked = await collectWorkspaceCodeFiles(dir, {
-          openTabs: ['D:\\private\\notes.ts', '\\\\server\\share\\notes.ts', outsideFile, insideFile],
+          priorityPaths: ['D:\\private\\notes.ts', '\\\\server\\share\\notes.ts', outsideFile, insideFile],
           maxFiles: 10,
         });
         assert.deepEqual(picked, ['src/index.ts']);
@@ -364,9 +390,11 @@ test('4.5 (files): TaskStore and SessionJournal handle reserved Windows names an
         title: 'Reserved name task',
         status: 'completed' as const,
         workspace: 'C:\\Users\\Dev\\Project',
-        apiMessages: [{ role: 'user', content: 'hi' }],
-        uiMessages: [{ id: 'm1', ts: 1, type: 'say', say: 'user', text: 'hi' }],
+        apiMessages: [{ role: 'user' as const, content: 'hi', ts: 1 }],
+        uiMessages: [{ id: 'm1', ts: 1, type: 'user' as const, text: 'hi' }],
         todos: [],
+        checkpoints: [],
+        requestCount: 1,
         totalTokensIn: 0,
         totalTokensOut: 0,
       };
@@ -391,9 +419,10 @@ test('4.5 (files): TaskStore and SessionJournal handle reserved Windows names an
 
 test('4.5 (files): compaction preserves Windows drive-letter paths and CRLF compacted blocks', () => {
   const messages: ApiMessage[] = [
-    { role: 'user', content: 'Initial request' },
+    { role: 'user', content: 'Initial request', ts: 1 },
     {
       role: 'user',
+      ts: 2,
       content: [
         '<compacted_context messages="6">',
         '## Modified files',
@@ -408,17 +437,19 @@ test('4.5 (files): compaction preserves Windows drive-letter paths and CRLF comp
     },
     {
       role: 'assistant',
+      ts: 3,
       content: '<write_to_file><path>src\\new.ts</path><content>export const n = 1;</content></write_to_file>',
     },
     {
       role: 'user',
+      ts: 4,
       content: 'The changes were applied successfully: src/new.ts (+1 -0)',
     },
-    { role: 'assistant', content: 'Step 2 done' },
-    { role: 'user', content: 'Step 3 prompt' },
-    { role: 'assistant', content: 'Step 3 done' },
-    { role: 'user', content: 'Step 4 prompt' },
-    { role: 'assistant', content: 'Step 4 done' },
+    { role: 'assistant', content: 'Step 2 done', ts: 5 },
+    { role: 'user', content: 'Step 3 prompt', ts: 6 },
+    { role: 'assistant', content: 'Step 3 done', ts: 7 },
+    { role: 'user', content: 'Step 4 prompt', ts: 8 },
+    { role: 'assistant', content: 'Step 4 done', ts: 9 },
   ];
 
   const result = structuredAutoCompact({ messages, keepSteps: 2 });
@@ -452,11 +483,13 @@ test('4.5 (files): contextInspector preserves PowerShell $& / $$ / $env sequence
     baseSystemPrompt: `You are an assistant.\n\n${rulesBlock}`,
     systemIncludesRulesAndMcp: true,
     rulesBlock,
-    messages: [{ role: 'user', content: 'Help me' }],
-    maxPromptChars: 4000,
+    messages: [{ role: 'user', content: 'Help me', ts: 1 }],
+    maxPromptChars: 12000,
     excludedIds: new Set(),
   });
   assert.ok(result.systemPrompt.includes('$env:PATH = "$&;$$;$env:USERPROFILE"'));
+  assert.ok(result.systemPrompt.includes('Write-Output $$.'));
+  assert.equal(result.systemPrompt.includes('Write-Output $.'), false);
   assert.equal(result.systemPrompt.includes('<project_rules>\n<project_rules>'), false);
 });
 
@@ -476,7 +509,7 @@ test('4.5 (files): write_to_file preserves existing UTF-8 BOM and CRLF line endi
       deleteFile: async (absPath) => {
         await fs.promises.rm(absPath, { force: true });
       },
-      runCommand: async () => ({ output: '', exitCode: 0 }),
+      runCommand: async () => ({ output: '', exitCode: 0, timedOut: false, aborted: false }),
     };
 
     const settings: AgentSettings = {
@@ -499,7 +532,7 @@ test('4.5 (files): write_to_file preserves existing UTF-8 BOM and CRLF line endi
       maxReadLines: 500,
       commandTimeoutSec: 30,
       terminalOutputLines: 200,
-      webSearch: 'off',
+      webSearch: 'never',
       contextStrategy: 'full',
       maxPromptChars: 40000,
       language: 'en',
@@ -546,7 +579,8 @@ test('4.5 (files): write_to_file preserves existing UTF-8 BOM and CRLF line endi
         onState: (owner) => {
           const status = owner.status;
           if (status.state === 'waiting' && status.askId) {
-            owner.respondToAsk(status.askId, true);
+            const askId = status.askId;
+            setTimeout(() => owner.respond(askId, { response: 'yes' }), 0);
           }
         },
       },
