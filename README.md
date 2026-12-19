@@ -5,7 +5,7 @@
 <img src="docs/visuals/hero.png" alt="PerplexiCode Kilo: one agent core for the IDE and pcode CLI, with MCP integrations and configurable approvals" width="100%" />
 
 [![Release](https://img.shields.io/github/v/release/MRX7999/PerplexiCode-Kilo?label=release&color=20b8cd)](https://github.com/MRX7999/PerplexiCode-Kilo/releases/latest)
-[![VS Code Marketplace](https://img.shields.io/badge/VS%20Code%20Marketplace-4.4.0-007acc)](https://marketplace.visualstudio.com/items?itemName=MRX7999.perplexicode-kilo)
+[![VS Code Marketplace](https://img.shields.io/badge/VS%20Code%20Marketplace-4.5.0-007acc)](https://marketplace.visualstudio.com/items?itemName=MRX7999.perplexicode-kilo)
 [![Open VSX](https://img.shields.io/open-vsx/v/MRX7999/perplexicode-kilo?label=Open%20VSX&color=a60ee5)](https://open-vsx.org/extension/MRX7999/perplexicode-kilo)
 [![Open VSX downloads](https://img.shields.io/open-vsx/dt/MRX7999/perplexicode-kilo?label=installs&color=5eead4)](https://open-vsx.org/extension/MRX7999/perplexicode-kilo)
 [![CI](https://img.shields.io/github/actions/workflow/status/MRX7999/PerplexiCode-Kilo/ci.yml?branch=master&label=CI)](https://github.com/MRX7999/PerplexiCode-Kilo/actions/workflows/ci.yml)
@@ -14,7 +14,7 @@
 [![Antigravity IDE](https://img.shields.io/badge/Antigravity%20IDE-supported-4285f4)](https://antigravity.google/download)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-[Overview](#features) · [Install](#install) · [Multi-Model Routing · 4.4](#44-multi-model-routing) · [Full Auto · 4.2](#42-full-auto) · [Auto Skill · 4.1](#41-auto-skill) · [What's new in 4.0](#40-remote-core-lsp-repl--quick-edit) · [3.5–3.8](#38-mcp-oauth-slash-prompts--cross-model-review) · [Interface & agents](#31-agents-skills--presets) · [MCP catalog](#34-mcp-catalog-security-and-parrot-os) · [MCP & compute](#33-mcp-servers-and-compute-modes) · [CLI](#30-headless-core--pcode-cli) · [Models](#models) · [Commands](#commands-and-shortcuts) · [Settings](#settings) · [Migrating to 4.0](#migrating-to-40) · [Build](#build-from-source) · [Help](#troubleshooting)
+[Overview](#features) · [Install](#install) · [Windows parity · 4.5](#45-windows-parity) · [Multi-Model Routing · 4.4](#44-multi-model-routing) · [Full Auto · 4.2](#42-full-auto) · [Auto Skill · 4.1](#41-auto-skill) · [What's new in 4.0](#40-remote-core-lsp-repl--quick-edit) · [3.5–3.8](#38-mcp-oauth-slash-prompts--cross-model-review) · [Interface & agents](#31-agents-skills--presets) · [MCP catalog](#34-mcp-catalog-security-and-parrot-os) · [MCP & compute](#33-mcp-servers-and-compute-modes) · [CLI](#30-headless-core--pcode-cli) · [Models](#models) · [Commands](#commands-and-shortcuts) · [Settings](#settings) · [Migrating to 4.0](#migrating-to-40) · [Build](#build-from-source) · [Help](#troubleshooting)
 
 [Core reference](docs/CORE-3.0.md) · [Security policy & threat model](SECURITY.md) · [Security & Parrot OS guide](docs/MCP-SECURITY-PARROT.md)
 
@@ -188,8 +188,41 @@ Sessions are kept in the editor's [SecretStorage](https://code.visualstudio.com/
 
 </details>
 
-<a id="44-multi-model-routing"></a>
+<a id="45-windows-parity"></a>
 <details open>
+<summary><strong>What's new · 4.5</strong> · Windows parity (experimental, on by default)</summary>
+
+On Windows the agent used to send every command to `cmd.exe` while telling the model it was in another shell, so multi-line commands ran only their first line, non-English output came back garbled, hooks written for `sh` did not run, and `pcode serve --socket` could not start. 4.5 fixes the bugs and adds a compatibility layer that is switched on by default and has no effect on macOS and Linux.
+
+| With the layer on (default) | Details |
+| --- | --- |
+| **Real shell** | The first one found: Git Bash → PowerShell 7 (`pwsh`) → Windows PowerShell 5.1 → `cmd.exe`. WSL `bash.exe` is never picked. Force one with `PCODE_WINDOWS_SHELL=bash|pwsh|powershell|cmd` or a full path. |
+| **Model knows the shell** | The system prompt names the shell that will really run the command and adds its syntax rules. |
+| **Text stays readable** | Output is read as UTF-8 (PowerShell through `-EncodedCommand`, `cmd.exe` started under code page 65001); characters split between chunks are joined. |
+| **Hooks** | Hook commands run through Git Bash `sh` when Git for Windows is installed; paths a hook prints as `/c/Users/...` are translated. |
+| **`pcode serve --socket <path>`** | The path is mapped to a named pipe `\\.\pipe\perplexicode-<hash>`; server and client use the same `--socket` value. The bearer token is still required. |
+| **MCP servers** | `%VAR%` and `~` in configs are expanded; a stopped server's whole process tree is ended. |
+| **Rules** | `permissions` rules written for `git`, `npm`, `node`, `python`… also match `GIT.EXE`, `npm.cmd` and CRLF line ends. |
+
+**Switch it off** (back to the 4.4 behaviour — bug and security fixes stay):
+
+| Where | How |
+| --- | --- |
+| IDE | **Settings → Commands → Windows compatibility layer**, or `"perplexicodeKilo.agent.windowsCompat": false` |
+| CLI | `pcode --no-windows-compat …` |
+| Environment | `PCODE_WINDOWS_COMPAT=0` |
+| `settings.json` | `"windowsCompat": false` in `~/.perplexicode/settings.json` or `.perplexicode/settings.json` |
+
+The IDE setting and the CLI flag win over the environment variable, which wins over `settings.json`. `pcode doctor` prints the state, where it came from and the detected shell.
+
+Fixed regardless of the switch: deny / ask rules and worktree confinement that Windows spellings could get around (`GIT.EXE push`, `cmd /c`, `pwsh -Command`, `git -C C:\…`, `cd /d`, `Set-Location`), protected files reached through `.MCP.JSON.`, 8.3 short names or alternate data streams, byte order marks and CRLF in edited files and JSON stores, `.cmd` launchers of MCP servers and language servers, DPAPI token storage and browser cookie reading, the sign-in URL cut at the first `&`, and `install.ps1` on Windows PowerShell 5.1. The full list is in [CHANGELOG.md](CHANGELOG.md).
+
+Tested on a GitHub Actions `windows-latest` runner (unit, agent, core and CLI suites plus tests that start the real shells). Not yet tested by us inside a desktop IDE on Windows — please [open an issue](https://github.com/MRX7999/PerplexiCode-Kilo/issues) with `pcode doctor` output if something still behaves differently from macOS or Linux.
+
+</details>
+
+<a id="44-multi-model-routing"></a>
+<details>
 <summary><strong>What's new · 4.4</strong> · Multi-Model Action Routing (Multi-Agent Model Matrix)</summary>
 
 Run each action with the model that fits it best — plan with a deep reasoning model, write code with your fastest accurate coder, delegate subtasks to a lightweight worker, review diffs with a second model family, and compact context cheaply.
@@ -813,6 +846,7 @@ Max models unlock automatically for Max accounts. If a Max model is picked on a 
 | `perplexicodeKilo.agent.modelRouting.roles` | `{}` | Per-action model overrides keyed by `architect`, `code`, `debug`, `review`, `ask`, `orchestrator`, `subtask`, `quickEdit`, `compact`. |
 | `perplexicodeKilo.agent.autoSkills` | `true` | Auto Skill: offer `find_skill` / `install_skill` to the agent. Every install asks. |
 | `perplexicodeKilo.agent.fullAuto` | `false` | Full Auto: never wait for approval or answers; guardrails are refused instead of asked; clean skills found by `find_skill` are installed (max 3 per task). User settings only. |
+| `perplexicodeKilo.agent.windowsCompat` | `true` | Experimental Windows compatibility layer: real shell detection, UTF-8 output, hooks through Git Bash, named pipe for `pcode serve --socket`. No effect on macOS and Linux. Also `pcode --no-windows-compat`, `PCODE_WINDOWS_COMPAT=0`. |
 | `perplexicodeKilo.agent.skillRegistries` | `["clawhub", "skills-sh"]` | Registries used by `find_skill` and Library → Skills → Search online. |
 | `perplexicodeKilo.rotation.maxRequestsPerMinute` | `12` | Conservative per-account RPM cap before rotating or throttling. |
 | `perplexicodeKilo.agent.language` | `auto` | Reply language, e.g. `en`, `ru`. |

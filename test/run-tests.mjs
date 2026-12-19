@@ -114,6 +114,12 @@ const suites = [
     options: { external: ['vscode', 'puppeteer-core', 'sql.js'] },
   },
   {
+    // 4.5 release: experimental Windows compatibility switch (default on, precedence), version and docs alignment, Windows CI job.
+    entry: 'release-4.5.test.ts',
+    outfile: 'release-4.5.test.cjs',
+    options: { external: ['vscode', 'puppeteer-core', 'sql.js'] },
+  },
+  {
     // 4.5 Windows parity (shell): execute_command shell selection, encoding, process tree, system prompt environment.
     entry: 'release-4.5-shell.test.ts',
     outfile: 'release-4.5-shell.test.cjs',

@@ -2,7 +2,7 @@
  * 4.5 Windows parity.
  *
  * One place for platform checks and for the experimental "Windows compatibility" switch
- * (`perplexicodeKilo.experimental.windowsCompat`, `experimentalWindowsCompat` in settings.json,
+ * (`perplexicodeKilo.agent.windowsCompat`, `windowsCompat` in settings.json,
  * `pcode --no-windows-compat`, `PCODE_WINDOWS_COMPAT=0`). The switch is ON by default.
  *
  * Rules for callers:
