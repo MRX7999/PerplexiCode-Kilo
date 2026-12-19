@@ -1121,7 +1121,7 @@ export function spawnShellCommand(
       FORCE_COLOR: '0',
       PYTHONIOENCODING: 'utf-8',
       CI: process.env.CI || '',
-    }, shellEnvAdditions(shellInfo, baseEnv));
+    }, shellEnvAdditions(shellInfo, baseEnv), spec.env);
     const spawnFn: SpawnFn = options.spawn ?? ((file, args, spawnOptions) => cp.spawn(file, args, spawnOptions));
     let child: cp.ChildProcess;
     try {
