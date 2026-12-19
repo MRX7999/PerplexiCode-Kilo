@@ -4,7 +4,10 @@ import * as http from 'http';
 import * as https from 'https';
 import * as os from 'os';
 import * as path from 'path';
+import { isWindows, windowsCompat } from './platform';
+import { mergeSpawnEnv, winEnv, windowsSpawnSpec } from './winSpawn';
 import type { McpOAuthConfig, McpOAuthRuntimeProvider } from './mcpOAuth';
+export { resolveSpawnTarget } from './winSpawn';
 
 /**
  * Claude Code compatible Model Context Protocol (MCP) client, config loader, and server.
@@ -170,12 +173,19 @@ export function resolveMcpPromptSlashCommand(
   };
 }
 
-/**
- * Expands Claude Code style `${VAR}` and `${VAR:-default}` placeholders in strings.
- */
+// Windows path syntax belongs only to stdio fields, never URLs, headers or OAuth data.
+function expandStdio(value: string, env: NodeJS.ProcessEnv): string {
+  if (windowsCompat()) {
+    value = value.replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (literal, name) => winEnv(env, name) ?? literal);
+    value = value.replace(/^~(?=[\\/]|$)/, () => winEnv(env, 'USERPROFILE') || os.homedir());
+  }
+  return expandMcpEnv(value, env);
+}
+
+/** Expands Claude Code style placeholders in strings. */
 export function expandMcpEnv(value: string, env: NodeJS.ProcessEnv = process.env): string {
   return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g, (_match, name: string, fallback?: string) => {
-    const current = env[name];
+    const current = isWindows() ? winEnv(env, name) : env[name];
     if (current !== undefined && current !== '') {
       return current;
     }
@@ -209,7 +219,7 @@ function parseServerEntry(
   const obj = raw as Record<string, unknown>;
   const rawType = typeof obj.type === 'string' ? obj.type.trim().toLowerCase() : typeof obj.transport === 'string' ? obj.transport.trim().toLowerCase() : '';
   const url = typeof obj.url === 'string' && obj.url.trim() ? expandMcpEnv(obj.url.trim(), env) : undefined;
-  const command = typeof obj.command === 'string' && obj.command.trim() ? expandMcpEnv(obj.command.trim(), env) : undefined;
+  const command = typeof obj.command === 'string' && obj.command.trim() ? expandStdio(obj.command.trim(), env) : undefined;
   if (!url && !command) {
     return undefined;
   }
@@ -219,11 +229,11 @@ function parseServerEntry(
       ? 'http'
       : 'stdio';
   const args = Array.isArray(obj.args)
-    ? obj.args.filter((item): item is string | number => typeof item === 'string' || typeof item === 'number').map((item) => expandMcpEnv(String(item), env))
+    ? obj.args.filter((item): item is string | number => typeof item === 'string' || typeof item === 'number').map((item) => expandStdio(String(item), env))
     : undefined;
   const serverEnv = expandStringMap(obj.env as Record<string, unknown> | undefined, env);
   const headers = expandStringMap(obj.headers as Record<string, unknown> | undefined, env);
-  const cwd = typeof obj.cwd === 'string' && obj.cwd.trim() ? expandMcpEnv(obj.cwd.trim(), env) : undefined;
+  const cwd = typeof obj.cwd === 'string' && obj.cwd.trim() ? expandStdio(obj.cwd.trim(), env) : undefined;
   const timeoutSec = typeof obj.timeout === 'number' && obj.timeout > 0
     ? obj.timeout
     : typeof obj.timeoutSec === 'number' && obj.timeoutSec > 0
@@ -299,7 +309,7 @@ function extractServersMap(parsed: unknown, allowBareMap: boolean): Record<strin
 
 function readJsonFile(file: string): unknown {
   try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
+    return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
   } catch {
     return undefined;
   }
@@ -315,6 +325,14 @@ export interface LoadMcpConfigOptions {
   strict?: boolean;
 }
 
+export function mcpProjectEntry<T>(projects: Record<string, T> | undefined, cwd: string): T | undefined {
+  if (!projects || projects[cwd] || !isWindows()) return projects?.[cwd];
+  const canonical = (s: string) => path.win32.normalize(s).replace(/\\$/, '').toLowerCase();
+  const current = canonical(cwd);
+  const key = Object.keys(projects).find((key) => canonical(key) === current);
+  return key ? projects[key] : undefined;
+}
+
 export function loadMcpServers(cwd: string, options: LoadMcpConfigOptions = {}): McpServerConfig[] {
   const home = options.home || os.homedir();
   const env = options.env || process.env;
@@ -326,7 +344,7 @@ export function loadMcpServers(cwd: string, options: LoadMcpConfigOptions = {}):
     for (const [name, raw] of Object.entries(map)) {
       if (!name.trim()) continue;
       const scopedEnv = options.serverEnv?.(name, scope, sourceFile, raw);
-      const entry = parseServerEntry(name, raw, scope, sourceFile, scopedEnv ? { ...env, ...scopedEnv } : env);
+      const entry = parseServerEntry(name, raw, scope, sourceFile, scopedEnv ? mergeSpawnEnv(env, scopedEnv) : env);
       if (entry) {
         byName.set(entry.name, entry);
       }
@@ -342,7 +360,7 @@ export function loadMcpServers(cwd: string, options: LoadMcpConfigOptions = {}):
         addFromMap(claudeJson.mcpServers as Record<string, unknown>, 'user', claudeJsonPath);
       }
       const projects = claudeJson.projects as Record<string, unknown> | undefined;
-      const projectEntry = projects?.[resolvedCwd] as Record<string, unknown> | undefined;
+      const projectEntry = mcpProjectEntry(projects, resolvedCwd) as Record<string, unknown> | undefined;
       if (projectEntry?.mcpServers && typeof projectEntry.mcpServers === 'object' && !Array.isArray(projectEntry.mcpServers)) {
         addFromMap(projectEntry.mcpServers as Record<string, unknown>, 'local', claudeJsonPath);
       }
@@ -545,38 +563,6 @@ interface McpConnection {
   isAlive(): boolean;
 }
 
-/**
- * Windows: `npx`, `npm`, `pnpm`, `yarn`, `bunx` and friends are `.cmd` shims that `spawn` can't start
- * directly (ENOENT). Resolve the shim through PATH/PATHEXT so configs copied from Claude Code docs work
- * without wrapping the command in `cmd /c`. Returns the command, args and whether a shell is required.
- */
-export function resolveSpawnTarget(command: string, args: string[], env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): { command: string; args: string[]; shell: boolean } {
-  if (platform !== 'win32') {
-    return { command, args, shell: false };
-  }
-  let resolved = command;
-  if (!/[\\/]/.test(command) && !path.extname(command)) {
-    const dirs = (env.PATH || env.Path || '').split(';').filter(Boolean);
-    const exts = (env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean);
-    outer: for (const dir of dirs) {
-      for (const ext of exts) {
-        const candidate = path.join(dir, command + ext);
-        if (fs.existsSync(candidate)) {
-          resolved = candidate;
-          break outer;
-        }
-      }
-    }
-  }
-  const needsShell = /\.(cmd|bat)$/i.test(resolved);
-  if (!needsShell) {
-    return { command: resolved, args, shell: false };
-  }
-  // cmd.exe joins arguments with spaces and does no quoting of its own.
-  const quote = (value: string) => (/[\s"&|<>^()]/.test(value) ? `"${value.replace(/"/g, '\\"')}"` : value);
-  return { command: quote(resolved), args: args.map(quote), shell: true };
-}
-
 class StdioMcpConnection implements McpConnection {
   private child?: cp.ChildProcessWithoutNullStreams;
   private nextId = 1;
@@ -596,22 +582,26 @@ class StdioMcpConnection implements McpConnection {
       throw new Error(`MCP server '${this.config.name}' has no command.`);
     }
     const cwd = this.config.cwd ? path.resolve(this.defaultCwd, this.config.cwd) : this.defaultCwd;
-    const env = { ...process.env, ...(this.config.env || {}) };
-    const target = resolveSpawnTarget(this.config.command, this.config.args || [], env);
-    const child = cp.spawn(target.command, target.args, {
-      cwd: fs.existsSync(cwd) ? cwd : this.defaultCwd,
+    const launchDir = fs.existsSync(cwd) ? cwd : this.defaultCwd;
+    const { command, args, env, windowsVerbatimArguments } = windowsSpawnSpec(
+      this.config.command, this.config.args || [], mergeSpawnEnv(process.env, this.config.env || {}), launchDir
+    );
+    const child = cp.spawn(command, args, {
+      cwd: launchDir,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
-      shell: target.shell,
+      windowsVerbatimArguments,
       windowsHide: true,
     });
     this.child = child;
+    child.stdin.on('error', (err) => this._failAll(err));
 
     child.stdout.on('data', (chunk: Buffer) => {
       this._onStdout(chunk);
     });
-    child.stderr.on('data', (chunk: Buffer) => {
-      this.stderrTail = (this.stderrTail + chunk.toString('utf8')).slice(-4000);
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk: string) => {
+      this.stderrTail = (this.stderrTail + chunk).slice(-4000);
     });
     child.on('error', (err) => {
       this._failAll(new Error(`MCP server '${this.config.name}' failed to start: ${err.message}`));
@@ -672,12 +662,22 @@ class StdioMcpConnection implements McpConnection {
     const child = this.child;
     this.child = undefined;
     if (!child) return;
+    if (windowsCompat() && child.pid && child.exitCode === null && !child.signalCode && !child.killed) {
+      // Killing only cmd.exe can leave the actual stdio server running with inherited pipes.
+      // Request tree shutdown before closing stdin, while the wrapper PID is still available.
+      const taskkill = process.env.SystemRoot ? path.join(process.env.SystemRoot, 'System32', 'taskkill.exe') : 'taskkill.exe';
+      const pid = String(child.pid);
+      const stopped = await new Promise<boolean>((resolve) => {
+        cp.execFile(taskkill, ['/PID', pid, '/T', '/F'], { windowsHide: true, timeout: 2500 }, (err) => resolve(!err));
+      });
+      if (stopped) return;
+    }
     try {
       child.stdin.end();
     } catch {
       // ignore
     }
-    if (child.exitCode === null && !child.killed) {
+    if (child.exitCode === null && !child.signalCode && !child.killed) {
       child.kill('SIGTERM');
       await new Promise<void>((resolve) => {
         const timer = setTimeout(() => {

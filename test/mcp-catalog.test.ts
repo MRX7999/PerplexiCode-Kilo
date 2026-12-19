@@ -57,12 +57,12 @@ test('catalog: find entries and reject unknown IDs without executing anything', 
 });
 
 test('catalog: reference server package names and uvx commands are exact', () => {
-  assert.deepStrictEqual(buildMcpCatalogConfig('filesystem', {}, '/tmp/project').args, ['-y', '@modelcontextprotocol/server-filesystem', '/tmp/project']);
+  assert.deepStrictEqual(buildMcpCatalogConfig('filesystem', {}, '/tmp/project').args, ['-y', '@modelcontextprotocol/server-filesystem', path.resolve('/tmp/project')]);
   assert.deepStrictEqual(buildMcpCatalogConfig('memory', {}, '/tmp/project').args, ['-y', '@modelcontextprotocol/server-memory']);
   assert.deepStrictEqual(buildMcpCatalogConfig('sequential-thinking', {}, '/tmp/project').args, ['-y', '@modelcontextprotocol/server-sequential-thinking']);
   for (const id of ['fetch', 'git', 'time']) assert.strictEqual(buildMcpCatalogConfig(id, {}, '/tmp/project').command, 'uvx');
   assert.deepStrictEqual(buildMcpCatalogConfig('fetch', {}, '/tmp/project').args, ['mcp-server-fetch']);
-  assert.deepStrictEqual(buildMcpCatalogConfig('git', {}, '/tmp/project').args, ['mcp-server-git', '--repository', '/tmp/project']);
+  assert.deepStrictEqual(buildMcpCatalogConfig('git', {}, '/tmp/project').args, ['mcp-server-git', '--repository', path.resolve('/tmp/project')]);
   assert.deepStrictEqual(buildMcpCatalogConfig('time', {}, '/tmp/project').args, ['mcp-server-time']);
 });
 

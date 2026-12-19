@@ -6,6 +6,7 @@ import * as https from 'https';
 import * as os from 'os';
 import * as path from 'path';
 import { McpSecretStore } from './mcpCredentials';
+import { currentPlatform } from './platform';
 
 export interface McpOAuthConfig {
   authorizationUrl?: string;
@@ -137,13 +138,14 @@ function defaultKeychainRunner(command: string, args: string[], stdinText?: stri
     };
     let child: cp.ChildProcessWithoutNullStreams;
     try {
-      child = cp.spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+      child = cp.spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     } catch (err) {
       finish({ code: 127, stdout: '', stderr: (err as Error).message });
       return;
     }
     let stdout = '';
     let stderr = '';
+    child.stdin.on('error', () => { /* A blocked or missing helper may close stdin before reading. */ });
     const timer = setTimeout(() => {
       try { child.kill('SIGKILL'); } catch { /* ignore */ }
       finish({ code: 124, stdout, stderr: 'keychain command timed out' });
@@ -191,7 +193,7 @@ export class SystemKeychainMcpOAuthStore implements McpOAuthTokenStore {
     allowFileFallback?: boolean;
   }) {
     this.home = options?.home || os.homedir();
-    this.platform = options?.platform || process.platform;
+    this.platform = options?.platform || currentPlatform();
     this.run = options?.runner || defaultKeychainRunner;
     this.allowFileFallback = options?.allowFileFallback ?? true;
   }
@@ -202,7 +204,7 @@ export class SystemKeychainMcpOAuthStore implements McpOAuthTokenStore {
 
   private readFallbackMap(): Record<string, string> {
     try {
-      const parsed = JSON.parse(fs.readFileSync(this.fallbackPath(), 'utf8'));
+      const parsed = JSON.parse(fs.readFileSync(this.fallbackPath(), 'utf8').replace(/^\uFEFF/, ''));
       return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, string> : {};
     } catch {
       return {};
@@ -218,6 +220,13 @@ export class SystemKeychainMcpOAuthStore implements McpOAuthTokenStore {
     } catch {
       // Windows ignore
     }
+  }
+
+  private runDpapi(script: string, input: string): Promise<KeychainExecResult> {
+    // Windows PowerShell 5.1 is not necessarily on PATH inside an extension host.
+    const system = process.env.SystemRoot && path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const exe = system && fs.existsSync(system) ? system : 'powershell.exe';
+    return this.run(exe, ['-NoProfile', '-NonInteractive', '-Command', "$ErrorActionPreference = 'Stop'; " + script], input);
   }
 
   async get(serverName: string, serverUrl: string): Promise<McpOAuthTokenSet | undefined> {
@@ -242,10 +251,10 @@ export class SystemKeychainMcpOAuthStore implements McpOAuthTokenStore {
       const dpapiFile = path.join(this.home, '.perplexicode', 'keychain', `${account}.dpapi`);
       if (fs.existsSync(dpapiFile)) {
         const cipher = fs.readFileSync(dpapiFile, 'utf8').trim();
-        const script = '$enc = [Console]::In.ReadToEnd().Trim(); $sec = ConvertTo-SecureString $enc; $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec); try { [Console]::Out.Write([Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }';
-        const res = await this.run('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], cipher);
+        const script = '$enc = [Console]::In.ReadToEnd().Trim(); $sec = ConvertTo-SecureString $enc; $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec); try { $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr); [Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($plain))) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }';
+        const res = await this.runDpapi(script, cipher);
         if (res.code === 0 && res.stdout.trim()) {
-          const tokens = parseStoredTokens(res.stdout.trim());
+          const tokens = parseStoredTokens(Buffer.from(res.stdout.trim(), 'base64').toString('utf8'));
           if (tokens) return tokens;
         }
       }
@@ -274,8 +283,9 @@ export class SystemKeychainMcpOAuthStore implements McpOAuthTokenStore {
       );
       storedInKeychain = res.code === 0;
     } else if (this.platform === 'win32') {
-      const script = '$plain = [Console]::In.ReadToEnd(); $sec = ConvertTo-SecureString $plain -AsPlainText -Force; [Console]::Out.Write((ConvertFrom-SecureString $sec))';
-      const res = await this.run('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], serialized);
+      // ASCII on the pipes, UTF-8 at the endpoints, regardless of console code page.
+      const script = '$plain = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd())); $sec = ConvertTo-SecureString $plain -AsPlainText -Force; [Console]::Out.Write((ConvertFrom-SecureString $sec))';
+      const res = await this.runDpapi(script, Buffer.from(serialized, 'utf8').toString('base64'));
       if (res.code === 0 && res.stdout.trim()) {
         const dpapiDir = path.join(this.home, '.perplexicode', 'keychain');
         fs.mkdirSync(dpapiDir, { recursive: true, mode: 0o700 });
