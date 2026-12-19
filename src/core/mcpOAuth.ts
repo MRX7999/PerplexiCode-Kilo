@@ -135,6 +135,12 @@ function dpapiError(result: KeychainExecResult): Error {
   return new Error('The system keychain is unavailable and the file fallback is disabled. PowerShell exit ' + result.code + ': ' + diagnostic);
 }
 
+/** Let Windows PowerShell 5.1 rebuild its own module path when the parent was started by pwsh 7. */
+export function keychainChildEnv(command: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  if (path.win32.basename(command).toLowerCase() !== 'powershell.exe') return env;
+  return Object.fromEntries(Object.entries(env).filter(([key]) => key.toLowerCase() !== 'psmodulepath'));
+}
+
 function defaultKeychainRunner(command: string, args: string[], stdinText?: string): Promise<KeychainExecResult> {
   return new Promise((resolve) => {
     let settled = false;
@@ -146,7 +152,9 @@ function defaultKeychainRunner(command: string, args: string[], stdinText?: stri
     };
     let child: cp.ChildProcessWithoutNullStreams;
     try {
-      child = cp.spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      child = cp.spawn(command, args, {
+        stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: keychainChildEnv(command, process.env),
+      });
     } catch (err) {
       finish({ code: 127, stdout: '', stderr: (err as Error).message });
       return;
