@@ -1,5 +1,7 @@
 import * as os from 'os';
 import * as path from 'path';
+import { isWindows, windowsCompat } from '../core/platform';
+import { windowsDenySegments, windowsPolicyPath, windowsShortName } from './winCommandPolicy';
 
 /**
  * Recursive shell command segment analyzer & protected-config path detector (F06 & F09).
@@ -576,6 +578,7 @@ export function analyzeShellCommand(command: string, depth = 0): ShellAnalysis {
   if (depth > 8) {
     return { valid: false, reason: 'Nested shell command depth exceeded.', segments: [] };
   }
+  if (windowsCompat()) command = command.replace(/\r\n/g, '\n');
   const trimmed = command.trim();
   if (!trimmed) {
     return { valid: false, reason: 'Empty shell command.', segments: [] };
@@ -591,6 +594,18 @@ export function analyzeShellCommand(command: string, depth = 0): ShellAnalysis {
   const heredoc = inspectHeredocs(command);
   if (!heredoc.valid) {
     return { valid: false, reason: heredoc.reason, segments: [] };
+  }
+
+  // POSIX quoting cannot safely interpret cmd expansion, PowerShell expressions
+  // or a backslash immediately before a Windows command separator.
+  if (isWindows()) {
+    const shell = heredoc.shellWithoutQuotedBodies;
+    const dynamic = /%[^%\r\n]+%|![\w.]+!|\$\{?env:|[`^]|\\[;&|<>"'\n]|\{[^}]*\}|(?:^|\s)&\s*["'$]/i.test(shell)
+      || /(?:^|\s)#.*[&|]|'[^'\n]*[&|<>][^'\n]*'/.test(shell);
+    const native = windowsDenySegments(shell);
+    if (dynamic || native.some(s => /^(?:cmd|pwsh|powershell|wsl|runas|gsudo|start-process|saps|start|iex|invoke-expression|invoke-command|call)(?:\s|$)/.test(s))) {
+      return { valid: false, reason: 'Windows shell expansion or nested execution requires manual confirmation.', segments: native };
+    }
   }
 
   const subScan = scanSubstitutions(heredoc.shellWithoutQuotedBodies);
@@ -740,6 +755,12 @@ function analyzeSingleSegment(rawSegment: string, depth: number): ShellAnalysis 
   const effectiveWords = words.slice(idx);
   const cmdWord = effectiveWords[0];
 
+  // Restrict convenience aliases to bare developer commands. Never let a
+  // path-qualified executable inherit an allow rule for its basename.
+  if (windowsCompat() && /^(?:git|node|npm|npx|tsc|python3?|pytest|go|cargo)(?:\.(?:exe|cmd|bat))?$/i.test(cmdWord.raw)) {
+    cmdWord.value = cmdWord.raw.toLowerCase().replace(/\.(?:exe|cmd|bat)$/, '');
+  }
+
   // Dynamic or globbed command word (`$CMD`, `${SHELL}`, `{rm,-rf}`, `/bin/r?`) is never auto-approved.
   if (cmdWord.hasParameterExpansion || cmdWord.hasUnquotedGlobOrBrace) {
     return {
@@ -830,12 +851,16 @@ function analyzeSingleSegment(rawSegment: string, depth: number): ShellAnalysis 
  * configuration file that MUST ALWAYS require explicit interactive user confirmation before editing.
  */
 export function isProtectedAgentConfigPath(absPath: string, cwd: string, home = os.homedir()): string | undefined {
-  const normalizedAbs = path.resolve(absPath);
-  const roots = [path.resolve(cwd), path.resolve(home)];
+  const win = isWindows();
+  if (win && windowsShortName(absPath)) return 'Windows short path';
+  const paths = win ? path.win32 : path;
+  const normalize = (p: string) => win ? windowsPolicyPath(paths.resolve(p)) : paths.resolve(p);
+  const normalizedAbs = normalize(absPath);
+  const roots = [normalize(cwd), normalize(home)];
 
   for (const root of roots) {
-    const rel = path.relative(root, normalizedAbs).replace(/\\/g, '/');
-    if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) {
+    const rel = paths.relative(root, normalizedAbs).replace(/\\/g, '/');
+    if (rel === '' || rel.startsWith('..') || paths.isAbsolute(rel)) {
       continue;
     }
     if (rel === '.claude' || rel.startsWith('.claude/')) {
@@ -860,7 +885,7 @@ export function isProtectedAgentConfigPath(absPath: string, cwd: string, home = 
     }
   }
 
-  const base = path.basename(normalizedAbs);
+  const base = paths.basename(normalizedAbs);
   if (base === '.mcp.json' || base === '.mcp.local.json' || base === '.claude.json') {
     return base;
   }
@@ -879,6 +904,12 @@ export function isProtectedAgentConfigPath(absPath: string, cwd: string, home = 
  * `hooks`, `.mcp.json`, `.claude/`) with any non-pure-read or redirection operation.
  */
 export function commandTouchesProtectedConfig(command: string): string | undefined {
+  if (isWindows()) {
+    command = command.toLowerCase().replace(/\\/g, '/').replace(/[`^]/g, '')
+      .replace(/\.+(?=[\s"';&|<>)/:]|$)/g, '').replace(/:/g, ' ');
+    if (windowsShortName(command)) return 'Windows short path';
+    if (/(?:^|[\s"'=<>|;&/])hooks\//.test(command)) return 'hooks/';
+  }
   const patterns: Array<[RegExp, string]> = [
     [/(?:^|[\s"'=<>|;&/])\.claude(?:\/|[\s"';&|<>)]|$)/, '.claude/'],
     [/(?:^|[\s"'=<>|;&/])\.claude\.json(?:[\s"';&|<>)]|$)/, '.claude.json'],
