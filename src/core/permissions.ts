@@ -1,6 +1,8 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { isWindows } from './platform';
+import { windowsDenySegments, windowsPolicyPath } from '../agent/winCommandPolicy';
 import {
   analyzeShellCommand,
   commandTouchesProtectedConfig,
@@ -202,8 +204,22 @@ export function pathGlobToRegex(glob: string): RegExp {
  */
 export function pathMatches(specifier: string, absPath: string, root: string): boolean {
   let pattern = specifier.trim();
+  const win = isWindows();
+  if (win) pattern = pattern.replace(/\\/g, '/').toLowerCase();
+  const anchored = win && /^(?:\/\/|[a-z]:\/)/.test(pattern);
   let base: string;
-  if (pattern.startsWith('//')) {
+  if (win && /^(?:\/\/)?[a-z]:\//.test(pattern)) {
+    // Read(//C:/...) is also produced by CoreGate. The drive is part of
+    // the root, not a pattern component relative to the current drive.
+    pattern = pattern.replace(/^\/\//, '');
+    base = pattern.slice(0, 3);
+    pattern = pattern.slice(3);
+  } else if (win && (specifier.trim().startsWith('\\\\') || pattern.startsWith('////'))) {
+    const unc = /^\/{2,4}([^/]+)\/([^/]+)(?:\/(.*))?$/.exec(pattern);
+    if (!unc) return false;
+    base = `//${unc[1]}/${unc[2]}/`;
+    pattern = unc[3] || '.';
+  } else if (pattern.startsWith('//')) {
     base = '/';
     pattern = pattern.slice(2);
   } else if (pattern.startsWith('~/')) {
@@ -213,12 +229,14 @@ export function pathMatches(specifier: string, absPath: string, root: string): b
     base = root;
     pattern = pattern.replace(/^\.?\//, '');
   }
-  const rel = toPosixRelative(base, absPath);
-  if (rel.startsWith('..') || path.isAbsolute(rel) || /^[a-zA-Z]:/.test(rel)) {
+  const rel = win
+    ? path.win32.relative(windowsPolicyPath(base), windowsPolicyPath(absPath)).replace(/\\/g, '/')
+    : toPosixRelative(base, absPath);
+  if (rel.startsWith('..') || (win ? path.win32 : path).isAbsolute(rel) || /^[a-zA-Z]:/.test(rel)) {
     return false;
   }
   const target = rel || '.';
-  if (!pattern.includes('/')) {
+  if (!anchored && !pattern.includes('/')) {
     const regex = pathGlobToRegex(pattern);
     return target.split('/').some((segment, index, parts) => regex.test(segment) && (index === parts.length - 1 || pattern.startsWith('.')));
   }
@@ -529,8 +547,14 @@ function ruleMatches(
     case 'read':
     case 'edit':
       return Boolean(target.absPath && (pathMatches(rule.specifier, target.absPath, cwd) || (target.realPath && pathMatches(rule.specifier, target.realPath, cwd))));
-    case 'bash':
-      return commandMatches(rule.specifier, segment ?? target.command ?? '');
+    case 'bash': {
+      const command = segment ?? target.command ?? '';
+      if (commandMatches(rule.specifier, command)) return true;
+      // Compare only the program name case-insensitively, never its arguments.
+      if (!isWindows() || !failClosedOnMalformed) return false;
+      const fold = (s: string) => s.replace(/^[^\s:*]+/, name => name.toLowerCase());
+      return commandMatches(fold(rule.specifier), fold(command));
+    }
     case 'task':
       return rule.specifier === target.subagent;
     case 'mcp': {
@@ -571,8 +595,10 @@ export function commandTouchesSecret(command: string): string | undefined {
   const shellOnly = stripHeredocBodies(command)
     .replace(/(?:^|\s)-m\s+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')/g, ' ');
   const tokens = shellOnly.split(/[\s"'`=<>|;&()]+/).filter(Boolean);
-  for (const token of tokens) {
-    if (/[{}[\],:;!?+*]/.test(token)) {
+  for (const raw of tokens) {
+    const token = isWindows() ? windowsPolicyPath(raw.replace(/\^/g, '')) : raw;
+    const withoutDrive = isWindows() ? token.replace(/^[a-z]:/, '') : token;
+    if (/[{}[\],:;!?+*]/.test(withoutDrive)) {
       continue;
     }
     const base = token.split('/').pop() || token;
@@ -625,7 +651,7 @@ export function evaluatePermission(config: PermissionConfig, tool: GateToolCall,
   // 4.2: command positions inside control flow (`if …; then X; fi`, `$(X)`, `bash -c "X"`) count too,
   // so a deny or ask rule cannot be stepped around by wrapping the command.
   const denyCheckSegments = target.category === 'bash'
-    ? Array.from(new Set([...(shellAnalysis?.segments || []), ...rawSegments, ...shellCommandPositions(target.command || ''), target.command || ''].filter(Boolean)))
+    ? Array.from(new Set([...(shellAnalysis?.segments || []), ...rawSegments, ...shellCommandPositions(target.command || ''), ...windowsDenySegments(target.command || ''), target.command || ''].filter(Boolean)))
     : [undefined];
   const segments = target.category === 'bash'
     ? (shellAnalysis?.segments || [])

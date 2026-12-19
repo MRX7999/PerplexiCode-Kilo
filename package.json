@@ -766,6 +766,11 @@
           "maximum": 30,
           "description": "Experimental Project mode: maximum workspace code files uploaded and attached per sync batch (up to 30)."
         },
+        "perplexicodeKilo.agent.windowsCompat": {
+          "type": "boolean",
+          "default": true,
+          "description": "Experimental (on by default): Windows compatibility layer. On Windows the agent runs commands in a real shell it detects (Git Bash, PowerShell 7, Windows PowerShell, then cmd) instead of always using cmd.exe, tells the model which shell syntax to write, reads console output as UTF-8 so non-English text is not garbled, and runs hooks through sh when Git for Windows is installed. Has no effect on macOS and Linux. Turn it off to get the 4.4 behaviour back."
+        },
         "perplexicodeKilo.agent.modelRouting.enabled": {
           "type": "boolean",
           "default": false,

@@ -82,6 +82,7 @@ import type { TodoItem } from './toolParser';
 import * as os from 'os';
 import { VsCodeAgentHost } from './vscodeHost';
 import { onDidChangeFallbackSetting, readSetting, writeSetting } from '../config/settingsStore';
+import { setWindowsCompat } from '../core/platform';
 
 type WebviewTarget = vscode.Webview;
 
@@ -875,6 +876,7 @@ export class AgentController implements vscode.Disposable {
       projectMode: config.get<boolean>('projectMode', false),
       projectAutoUpload: config.get<boolean>('projectAutoUpload', true),
       projectMaxFiles: clamp(config.get<number>('projectMaxFiles', 15), 1, 30),
+      windowsCompat: applyWindowsCompat(config.get<boolean>('windowsCompat', true)),
       modelRouting: normalizeModelRouting({
         enabled: config.get<boolean>('modelRouting.enabled', false),
         roles: config.get<Record<string, unknown>>('modelRouting.roles', {}),
@@ -2683,6 +2685,12 @@ export function splitCommandLine(line: string): string[] {
 
 function truncate(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max)}\n[... truncated ${text.length - max} characters ...]` : text;
+}
+
+/** 4.5: keeps the process-wide experimental Windows compatibility switch in sync with the IDE setting. */
+function applyWindowsCompat(enabled: boolean): boolean {
+  setWindowsCompat(enabled);
+  return enabled;
 }
 
 function clamp(value: number, min: number, max: number): number {
