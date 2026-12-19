@@ -1,48 +1,11 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { perplexicodeHome } from '../core/journal';
+import { detectBrowserExecutable } from '../api/winBrowser';
 
 /** Same browser candidates as the extension's LoginProvider, plus PCODE_BROWSER override. */
 export function detectBrowserPath(): string | null {
-  const override = process.env.PCODE_BROWSER;
-  if (override && fs.existsSync(override)) {
-    return override;
-  }
-  const candidates: string[] = [];
-  if (process.platform === 'win32') {
-    const pf = process.env['ProgramFiles'] || 'C:\\Program Files';
-    const pfx = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
-    const la = process.env['LOCALAPPDATA'] || '';
-    candidates.push(
-      path.join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-      path.join(pfx, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-      path.join(la, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-      path.join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-      path.join(pfx, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-      path.join(pf, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
-    );
-  } else if (process.platform === 'darwin') {
-    candidates.push(
-      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-      '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
-      '/Applications/Chromium.app/Contents/MacOS/Chromium',
-    );
-  } else {
-    candidates.push(
-      '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable',
-      '/usr/bin/chromium', '/usr/bin/chromium-browser',
-      '/usr/bin/microsoft-edge', '/usr/bin/brave-browser',
-    );
-  }
-  for (const candidate of candidates) {
-    try {
-      if (fs.existsSync(candidate)) return candidate;
-    } catch {
-      continue;
-    }
-  }
-  return null;
+  return detectBrowserExecutable({ checkEnvOverride: true });
 }
 
 /**

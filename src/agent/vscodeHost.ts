@@ -11,14 +11,7 @@ import {
   spawnShellCommand,
   toPosixRelative,
 } from './tools';
-
-function sameFsPath(a: string, b: string): boolean {
-  const normA = path.resolve(a);
-  const normB = path.resolve(b);
-  return process.platform === 'win32'
-    ? normA.toLowerCase() === normB.toLowerCase()
-    : normA === normB;
-}
+import { normalizeFsPathKey, ripgrepCandidates, sameFsPath } from './winIdeHelpers';
 
 /** AgentHost backed by the VS Code / Antigravity editor APIs. */
 export class VsCodeAgentHost implements AgentHost {
@@ -39,10 +32,10 @@ export class VsCodeAgentHost implements AgentHost {
   }
 
   async writeFile(absPath: string, content: string): Promise<void> {
-    const uri = vscode.Uri.file(absPath);
-    const diagKey = process.platform === 'win32' ? path.resolve(absPath).toLowerCase() : path.resolve(absPath);
-    this.diagnosticsBefore.set(diagKey, toIdeDiagnostics(vscode.languages.getDiagnostics(uri)));
     const open = vscode.workspace.textDocuments.find((doc) => sameFsPath(doc.uri.fsPath, absPath));
+    const uri = open ? open.uri : vscode.Uri.file(absPath);
+    const diagKey = normalizeFsPathKey(absPath);
+    this.diagnosticsBefore.set(diagKey, toIdeDiagnostics(vscode.languages.getDiagnostics(uri)));
     if (open) {
       const edit = new vscode.WorkspaceEdit();
       edit.replace(uri, new vscode.Range(open.positionAt(0), open.positionAt(open.getText().length)), content);
@@ -75,7 +68,8 @@ export class VsCodeAgentHost implements AgentHost {
   }
 
   async getDiagnostics(absPath: string): Promise<string> {
-    const uri = vscode.Uri.file(absPath);
+    const open = vscode.workspace.textDocuments.find((doc) => sameFsPath(doc.uri.fsPath, absPath));
+    const uri = open ? open.uri : vscode.Uri.file(absPath);
     try {
       await vscode.workspace.openTextDocument(uri);
     } catch {
@@ -84,7 +78,7 @@ export class VsCodeAgentHost implements AgentHost {
     if (this.diagnosticsSettleMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, this.diagnosticsSettleMs));
     }
-    const diagKey = process.platform === 'win32' ? path.resolve(absPath).toLowerCase() : path.resolve(absPath);
+    const diagKey = normalizeFsPathKey(absPath);
     const before = this.diagnosticsBefore.get(diagKey) || [];
     const after = toIdeDiagnostics(vscode.languages.getDiagnostics(uri));
     const rel = toPosixRelative(this.cwd, absPath);
@@ -199,14 +193,7 @@ export class VsCodeAgentHost implements AgentHost {
   }
 
   ripgrepPath(): string | undefined {
-    const binary = process.platform === 'win32' ? 'rg.exe' : 'rg';
-    const candidates = [
-      path.join(vscode.env.appRoot, 'node_modules', '@vscode', 'ripgrep', 'bin', binary),
-      path.join(vscode.env.appRoot, 'node_modules.asar.unpacked', '@vscode', 'ripgrep', 'bin', binary),
-      path.join(vscode.env.appRoot, 'node_modules', 'vscode-ripgrep', 'bin', binary),
-      path.join(vscode.env.appRoot, 'node_modules.asar.unpacked', 'vscode-ripgrep', 'bin', binary),
-    ];
-    return candidates.find((candidate) => fs.existsSync(candidate));
+    return ripgrepCandidates(vscode.env.appRoot).find((candidate) => fs.existsSync(candidate));
   }
 
   openTabs(): string[] {
