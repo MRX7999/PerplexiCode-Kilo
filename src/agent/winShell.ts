@@ -300,7 +300,17 @@ export function shellSpawnSpec(shell: ShellInfo, command: string, utf8 = windows
 
 /** Extra environment for the shell (Git Bash: stay in cwd, UTF-8 locale). */
 export function shellEnvAdditions(shell: ShellInfo, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  if (!isWindows() || !windowsCompat()) {
+  if (!isWindows()) {
+    return {};
+  }
+  if (shell.kind === 'powershell') {
+    // Correctness fix (ungated): started from a pwsh 7 terminal (`code .`), the inherited PSModulePath
+    // points at PowerShell 7 modules and 5.1 fails to autoload its own (Get-FileHash, Expand-Archive,
+    // ConvertTo-SecureString: CouldNotAutoloadMatchingModule). Removing it lets 5.1 rebuild its default.
+    // `undefined` deletes the variable in mergeEnv (any casing). Never for pwsh 7.
+    return windowsCompat() ? { PYTHONUTF8: '1', PSModulePath: undefined } : { PSModulePath: undefined };
+  }
+  if (!windowsCompat()) {
     return {};
   }
   const extra: NodeJS.ProcessEnv = { PYTHONUTF8: '1' };
