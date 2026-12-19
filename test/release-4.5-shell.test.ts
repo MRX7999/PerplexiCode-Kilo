@@ -52,6 +52,15 @@ async function onWindows<T>(compat: boolean, fn: () => T | Promise<T>): Promise<
   }
 }
 
+class FakeChild extends EventEmitter {
+  stdout = new PassThrough();
+  stderr = new PassThrough();
+  pid = 777;
+  kill(): boolean {
+    return true;
+  }
+}
+
 const GIT = 'C:\\Program Files\\Git';
 const FAKE_ENV: NodeJS.ProcessEnv = {
   Path: `C:\\Windows\\System32;${GIT}\\cmd;C:\\Program Files\\PowerShell\\7`,
@@ -157,6 +166,31 @@ test('4.5 (shell): Windows env merge is case-insensitive (PATH replaces Path, no
   }
 });
 
+test('4.5 (shell): Windows PowerShell 5.1 does not inherit PowerShell 7 PSModulePath; pwsh 7 does', async () => {
+  for (const compat of [true, false]) {
+    await onWindows(compat, async () => {
+      const envFor = async (shell: ShellInfo) => {
+        let seen: NodeJS.ProcessEnv | undefined;
+        await spawnShellCommand('Get-FileHash x', 'C:\\proj', {
+          signal: new AbortController().signal,
+          timeoutMs: 0,
+          shell,
+          env: { psmodulepath: 'C:\\Program Files\\PowerShell\\7\\Modules' },
+          spawn: (_file, _args, options) => {
+            seen = options.env as NodeJS.ProcessEnv;
+            const child = new FakeChild();
+            setImmediate(() => child.emit('close', 0));
+            return child as never;
+          },
+        });
+        return Object.keys(seen || {}).filter((key) => key.toLowerCase() === 'psmodulepath');
+      };
+      assert.deepEqual(await envFor({ kind: 'powershell', path: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', label: 'Windows PowerShell 5.1' }), []);
+      assert.deepEqual(await envFor({ kind: 'pwsh', path: 'C:\\Program Files\\PowerShell\\7\\pwsh.exe', label: 'pwsh' }), ['psmodulepath']);
+    });
+  }
+});
+
 test('4.5 (shell): killProcessTree uses taskkill /T /F on Windows', async () => {
   await onWindows(true, () => {
     const calls: string[][] = [];
@@ -186,15 +220,6 @@ test('4.5 (shell): console decoding keeps split UTF-8 characters and decodes OEM
     assert.equal(decodeConsoleOutput(utf8, 'ibm866'), 'Привет, мир ✓');
   });
 });
-
-class FakeChild extends EventEmitter {
-  stdout = new PassThrough();
-  stderr = new PassThrough();
-  pid = 777;
-  kill(): boolean {
-    return true;
-  }
-}
 
 test('4.5 (shell): spawnShellCommand on Windows passes shell, args, env and stdio; compat OFF keeps 4.4', async () => {
   const shell: ShellInfo = { kind: 'bash', path: `${GIT}\\bin\\bash.exe`, label: 'Git Bash (bash)' };
@@ -373,6 +398,9 @@ test('4.5 (shell): real Windows shells run quoting, Cyrillic, exit codes and mul
         assert.match(env.output, /v=ok/, `${shell.kind}: ${env.output}`);
         // No stdin: a prompt fails fast instead of waiting for the timeout.
         if (shell.kind === 'pwsh' || shell.kind === 'powershell') {
+          // Module cmdlets autoload even when the parent was started from pwsh 7 (PSModulePath).
+          const hash = await run("Set-Content -Path h.txt -Value x; Write-Output (Get-FileHash -Path h.txt).Hash.Length");
+          assert.match(hash.output, /\b64\b/, `${shell.kind}: ${hash.output}`);
           const read = await run('Read-Host "name"');
           assert.notEqual(read.exitCode, 0);
           assert.equal(read.timedOut, false);
