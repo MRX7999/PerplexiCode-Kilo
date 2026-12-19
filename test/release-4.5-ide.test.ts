@@ -67,13 +67,20 @@ test('4.5 (ide): ChromeCookieReader detects running browsers via CSV tasklist wi
   }
 });
 
-test('4.5 (ide): ChromeCookieReader DPAPI uses execFileSync powershell.exe and rejects empty output', () => {
+test('4.5 (ide): ChromeCookieReader DPAPI uses execFileSync powershell.exe, strips PSModulePath, and rejects empty output', () => {
   try {
     setPlatformForTests('win32');
     const calls: Array<{ file: string; args: readonly string[]; opts: any }> = [];
     const fakeKey = crypto.randomBytes(32);
 
     const reader = new ChromeCookieReader({
+      env: {
+        SystemRoot: 'C:\\Windows',
+        PSModulePath: 'C:\\Program Files\\PowerShell\\7\\Modules',
+        psmodulepath: 'C:\\Users\\Dev\\Documents\\PowerShell\\Modules',
+        PSMODULEPATH: 'C:\\Other\\PS7\\Modules',
+        USERPROFILE: 'C:\\Users\\Dev',
+      },
       execFileSync: ((file: string, args: readonly string[], opts: any) => {
         calls.push({ file, args, opts });
         return `${fakeKey.toString('base64')}\r\n`;
@@ -87,7 +94,22 @@ test('4.5 (ide): ChromeCookieReader DPAPI uses execFileSync powershell.exe and r
     assert.equal(calls[0].args[0], '-NoProfile');
     assert.equal(calls[0].args[1], '-NonInteractive');
     assert.equal(calls[0].args[2], '-Command');
+    const script = String(calls[0].args[3]);
+    assert.ok(script.indexOf('Add-Type -AssemblyName System.Security') >= 0);
+    assert.ok(
+      script.indexOf('Add-Type -AssemblyName System.Security') <
+      script.indexOf('[System.Security.Cryptography.ProtectedData]::Unprotect')
+    );
     assert.equal(calls[0].opts.windowsHide, true);
+    assert.ok(calls[0].opts.env && typeof calls[0].opts.env === 'object');
+    const envKeys = Object.keys(calls[0].opts.env);
+    assert.equal(
+      envKeys.some((k) => k.toLowerCase() === 'psmodulepath'),
+      false,
+      'PSModulePath must be stripped in every casing for Windows PowerShell 5.1'
+    );
+    assert.equal(calls[0].opts.env.SystemRoot, 'C:\\Windows');
+    assert.equal(calls[0].opts.env.USERPROFILE, 'C:\\Users\\Dev');
 
     // Empty output must return null, not a truthy 0-byte Buffer
     const emptyReader = new ChromeCookieReader({

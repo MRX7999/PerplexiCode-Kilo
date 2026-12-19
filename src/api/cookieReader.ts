@@ -8,6 +8,20 @@ import { getWindowsLocalAppData } from './winBrowser';
 
 export type CookieReadFailureReason = 'app-bound-encryption' | 'browser-locked' | null;
 
+/**
+ * Strip `PSModulePath` (in any casing) from the environment passed to Windows PowerShell 5.1
+ * (`powershell.exe`). When the parent process was launched from PowerShell 7 (`pwsh`),
+ * inherited PS7 module paths cause Windows PowerShell 5.1 to fail autoloading built-in modules.
+ */
+export function stripPsModulePath(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === 'psmodulepath') { continue; }
+    clean[key] = value;
+  }
+  return clean;
+}
+
 export interface CookieReaderDeps {
   execFileSync?: typeof execFileSync;
   env?: NodeJS.ProcessEnv;
@@ -318,11 +332,17 @@ export class ChromeCookieReader {
 
     try {
       const b64 = dpapiBlob.toString('base64');
-      const psScript = `Add-Type -AssemblyName System.Security; $b=[Convert]::FromBase64String('${b64}'); $d=[Security.Cryptography.ProtectedData]::Unprotect($b,$null,'CurrentUser'); [Convert]::ToBase64String($d)`;
+      const psScript = `Add-Type -AssemblyName System.Security; $b=[Convert]::FromBase64String('${b64}'); $d=[System.Security.Cryptography.ProtectedData]::Unprotect($b,$null,'CurrentUser'); [Convert]::ToBase64String($d)`;
       const result = this.deps.execFileSync(
         'powershell.exe',
         ['-NoProfile', '-NonInteractive', '-Command', psScript],
-        { encoding: 'utf-8', timeout: 10000, windowsHide: true, stdio: 'pipe' }
+        {
+          encoding: 'utf-8',
+          timeout: 10000,
+          windowsHide: true,
+          stdio: 'pipe',
+          env: stripPsModulePath(this.deps.env),
+        }
       );
       const trimmed = String(result).trim();
       if (!trimmed) { return null; }
