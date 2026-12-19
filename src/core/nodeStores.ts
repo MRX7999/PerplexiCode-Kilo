@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { perplexicodeHome } from './journal';
+import { renameWithRetrySync, stripBom } from './winCore';
 
 /**
  * File-backed replacements for vscode.Memento and vscode.SecretStorage, so the existing
@@ -15,7 +16,8 @@ import { perplexicodeHome } from './journal';
 
 function readJsonFile(file: string): Record<string, unknown> {
   try {
-    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    // 4.5: a BOM (file saved by Notepad) used to parse as {} and the next write dropped every account.
+    const parsed = JSON.parse(stripBom(fs.readFileSync(file, 'utf8')));
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
   } catch {
     return {};
@@ -26,7 +28,13 @@ function writeJsonFile(file: string, data: Record<string, unknown>): void {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  try {
+    // 4.5: Windows briefly locks the target (antivirus, a second pcode reading it): retry, never leave tmp behind.
+    renameWithRetrySync(tmp, file);
+  } catch (error) {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    throw error;
+  }
   try {
     fs.chmodSync(file, 0o600);
   } catch {

@@ -10,8 +10,10 @@ import type { WorktreeChangedFile, WorktreeResultCard } from '../agent/types';
 import type { SubagentDefinition } from './agents';
 import type { HookEngine } from './hooks';
 import { parseRule, ruleCoversTool } from './permissions';
+import { isWindows } from './platform';
 import type { PermissionMode } from './types';
 import type { VerificationReport } from './verification';
+import { rmOptions } from './winCore';
 
 export type { WorktreeChangedFile, WorktreeResultCard };
 
@@ -188,7 +190,7 @@ export async function createIsolatedWorktree(options: CreateWorktreeOptions): Pr
   if (fs.existsSync(worktreePath)) {
     runGit(inspection.repoRoot, ['worktree', 'remove', '--force', worktreePath]);
     if (fs.existsSync(worktreePath)) {
-      fs.rmSync(worktreePath, { recursive: true, force: true });
+      fs.rmSync(worktreePath, rmOptions());
     }
   }
 
@@ -212,7 +214,7 @@ export async function createIsolatedWorktree(options: CreateWorktreeOptions): Pr
     });
     if (decision.block || decision.permission === 'deny' || decision.stopTask) {
       runGit(inspection.repoRoot, ['worktree', 'remove', '--force', worktreePath]);
-      fs.rmSync(worktreePath, { recursive: true, force: true });
+      fs.rmSync(worktreePath, rmOptions());
       throw new WorktreeHookBlockedError(
         decision.reason || decision.stopReason || 'Worktree creation was blocked by the WorktreeCreate hook.'
       );
@@ -223,7 +225,7 @@ export async function createIsolatedWorktree(options: CreateWorktreeOptions): Pr
         const customReal = safeRealpath(candidateCustom);
         if (customReal !== worktreePath) {
           runGit(inspection.repoRoot, ['worktree', 'remove', '--force', worktreePath]);
-          fs.rmSync(worktreePath, { recursive: true, force: true });
+          fs.rmSync(worktreePath, rmOptions());
           worktreePath = customReal;
           createdByHook = true;
         }
@@ -336,7 +338,7 @@ export async function removeIsolatedWorktree(
     runGit(handle.mainRepoRoot, ['worktree', 'prune']);
   }
   if (fs.existsSync(handle.worktreePath)) {
-    fs.rmSync(handle.worktreePath, { recursive: true, force: true });
+    fs.rmSync(handle.worktreePath, rmOptions());
   }
   if (handle.gitCommonDir) {
     const metaPath = path.join(handle.gitCommonDir, 'perplexicode-worktrees', `${handle.name}.meta.json`);
@@ -420,7 +422,12 @@ export function enforceWorktreePathIsolation(
   return { ok: true, resolvedPath: lexResolved };
 }
 
-function tokenizeSimpleWords(segment: string): string[] {
+/**
+ * @param windows 4.5: Windows shells (cmd, PowerShell) treat `\\` as a path separator, not an escape,
+ *   and cmd uses `^` as its escape. Keeping backslashes literal is also the conservative reading for
+ *   Git Bash (`cd ..\\..` would otherwise be checked as the harmless `....`).
+ */
+function tokenizeSimpleWords(segment: string, windows = false): string[] {
   const tokens: string[] = [];
   let current = '';
   let quote: "'" | '"' | null = null;
@@ -429,7 +436,7 @@ function tokenizeSimpleWords(segment: string): string[] {
     if (quote) {
       if (ch === quote) {
         quote = null;
-      } else if (ch === '\\' && quote === '"' && i + 1 < segment.length) {
+      } else if (ch === '\\' && quote === '"' && !windows && i + 1 < segment.length) {
         current += segment[i + 1];
         i += 1;
       } else {
@@ -441,7 +448,10 @@ function tokenizeSimpleWords(segment: string): string[] {
       quote = ch;
       continue;
     }
-    if (ch === '\\' && i + 1 < segment.length) {
+    if (windows && ch === '^') {
+      continue;
+    }
+    if (ch === '\\' && !windows && i + 1 < segment.length) {
       current += segment[i + 1];
       i += 1;
       continue;
@@ -459,6 +469,59 @@ function tokenizeSimpleWords(segment: string): string[] {
     tokens.push(current);
   }
   return tokens;
+}
+
+/**
+ * 4.5: Splits a command the way cmd.exe / PowerShell would chain it, independent of the POSIX parser:
+ * on unquoted `&`, `&&`, `|`, `||`, `;`, parentheses and line breaks. `^` (cmd escape) is dropped
+ * but never protects a separator, and single quotes do not quote (cmd), so the split errs on the side
+ * of finding more segments.
+ */
+export function windowsRawSegments(command: string): string[] {
+  const out: string[] = [];
+  let current = '';
+  let inQuote = false;
+  const push = () => {
+    const trimmed = current.trim().replace(/^@+/, '').trim();
+    if (trimmed) out.push(trimmed);
+    current = '';
+  };
+  for (const ch of command) {
+    if (inQuote) {
+      current += ch;
+      if (ch === '"') inQuote = false;
+      continue;
+    }
+    if (ch === '"') {
+      inQuote = true;
+      current += ch;
+      continue;
+    }
+    if (ch === '^') continue;
+    if ('&|;()\r\n'.includes(ch)) {
+      push();
+      continue;
+    }
+    current += ch;
+  }
+  push();
+  return out;
+}
+
+/** cmd / PowerShell builtins that change the working directory. */
+const WINDOWS_CD_COMMANDS = new Set(['cd', 'chdir', 'pushd', 'set-location', 'sl', 'push-location']);
+/** `%USERPROFILE%`, `$env:TEMP`, `$HOME`, `${VAR}`: the target is only known at run time. */
+const WINDOWS_DYNAMIC_PATH = /%[^%\s]+%|\$env:|\$\{?[A-Za-z_]/i;
+
+function windowsCommandWords(first: string, rest: string[]): { bin: string; args: string[] } {
+  const norm = (value: string) => value.replace(/\\/g, '/');
+  // `cd..`, `cd\`, `cd/x`: cmd accepts the target glued to the builtin.
+  const glued = /^(cd|chdir|pushd)([.\\/].*)$/i.exec(first);
+  if (glued) {
+    return { bin: glued[1].toLowerCase(), args: [glued[2], ...rest].map(norm) };
+  }
+  const bin = path.win32.basename(first).toLowerCase().replace(/\.(exe|com|cmd|bat)$/, '');
+  return { bin, args: rest.map(norm) };
 }
 
 /**
@@ -492,11 +555,11 @@ export function enforceWorktreeCommandIsolation(params: {
     };
   }
 
-  let effectiveCwd = baseCwdCheck.resolvedPath;
+  const effectiveCwd = baseCwdCheck.resolvedPath;
 
   // Pre-scan raw command tokens for GIT_DIR / GIT_WORK_TREE / GIT_COMMON_DIR / GIT_INDEX_FILE
   // before analyzeShellCommand normalizes away leading VAR=val prefixes.
-  for (const rawTok of tokenizeSimpleWords(params.command)) {
+  for (const rawTok of tokenizeSimpleWords(params.command, isWindows())) {
     const cleanTok = rawTok.replace(/^[;|&()]+|[;|&()]+$/g, '');
     const m = /^(GIT_DIR|GIT_WORK_TREE|GIT_COMMON_DIR|GIT_INDEX_FILE)=(.*)$/.exec(cleanTok);
     if (m) {
@@ -512,197 +575,231 @@ export function enforceWorktreeCommandIsolation(params: {
     }
   }
 
-  for (const segment of analysis.segments) {
-    const rawTokens = tokenizeSimpleWords(segment);
-    if (rawTokens.length === 0) continue;
+  // 4.5: one pass over the parser's segments and, on Windows, a second pass over a cmd-style split of
+  // the raw command, so confinement does not depend on how the POSIX parser treats backslashes.
+  const win = isWindows();
+  const checkSegments = (segments: string[]): { ok: boolean; reason?: string } => {
+    let effectiveCwd = baseCwdCheck.resolvedPath;
+    for (const segment of segments) {
+      const rawTokens = tokenizeSimpleWords(segment, win);
+      if (rawTokens.length === 0) continue;
 
-    // Strip leading VAR=val assignments and transparent wrappers
-    let idx = 0;
-    while (idx < rawTokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(rawTokens[idx])) {
-      const eqPos = rawTokens[idx].indexOf('=');
-      const envKey = rawTokens[idx].slice(0, eqPos);
-      const envVal = rawTokens[idx].slice(eqPos + 1);
-      if (envKey === 'GIT_DIR' || envKey === 'GIT_WORK_TREE' || envKey === 'GIT_COMMON_DIR') {
-        const envPathCheck = enforceWorktreePathIsolation(wtReal, path.resolve(effectiveCwd, envVal));
-        if (!envPathCheck.ok) {
-          return {
-            ok: false,
-            reason: `Variable ${envKey} points outside the isolated worktree: ${envVal}`,
-          };
-        }
-      }
-      idx += 1;
-    }
-    while (idx < rawTokens.length && (rawTokens[idx] === 'env' || rawTokens[idx] === 'command' || rawTokens[idx] === 'nohup' || rawTokens[idx] === 'time')) {
-      idx += 1;
+      // Strip leading VAR=val assignments and transparent wrappers
+      let idx = 0;
       while (idx < rawTokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(rawTokens[idx])) {
+        const eqPos = rawTokens[idx].indexOf('=');
+        const envKey = rawTokens[idx].slice(0, eqPos);
+        const envVal = rawTokens[idx].slice(eqPos + 1);
+        if (envKey === 'GIT_DIR' || envKey === 'GIT_WORK_TREE' || envKey === 'GIT_COMMON_DIR') {
+          const envPathCheck = enforceWorktreePathIsolation(wtReal, path.resolve(effectiveCwd, envVal));
+          if (!envPathCheck.ok) {
+            return {
+              ok: false,
+              reason: `Variable ${envKey} points outside the isolated worktree: ${envVal}`,
+            };
+          }
+        }
         idx += 1;
       }
-    }
-    if (idx >= rawTokens.length) continue;
-
-    const bin = path.basename(rawTokens[idx]);
-    const args = rawTokens.slice(idx + 1);
-
-    // 1. cd / pushd confinement
-    if (bin === 'cd' || bin === 'pushd') {
-      const target = args[0] || '~';
-      if (target === '~' || target.startsWith('~/') || target === '-') {
-        return {
-          ok: false,
-          reason: `'${bin} ${target}' leaves the isolated worktree and is not allowed.`,
-        };
-      }
-      const nextAbs = path.resolve(effectiveCwd, target);
-      const check = enforceWorktreePathIsolation(wtReal, nextAbs);
-      if (!check.ok) {
-        return { ok: false, reason: check.reason };
-      }
-      effectiveCwd = check.resolvedPath;
-      continue;
-    }
-
-    // 2. git -C / --git-dir / --work-tree / push / worktree confinement
-    if (bin === 'git') {
-      let gitSubcmd: string | undefined;
-      for (let i = 0; i < args.length; i += 1) {
-        const arg = args[i];
-        if (arg === '-C') {
-          const dirArg = args[i + 1] || '';
-          const check = enforceWorktreePathIsolation(wtReal, path.resolve(effectiveCwd, dirArg));
-          if (!check.ok) {
-            return {
-              ok: false,
-              reason: `'git -C ${dirArg}' reaches outside the isolated worktree.`,
-            };
-          }
-          i += 1;
-          continue;
+      while (idx < rawTokens.length && (rawTokens[idx] === 'env' || rawTokens[idx] === 'command' || rawTokens[idx] === 'nohup' || rawTokens[idx] === 'time')) {
+        idx += 1;
+        while (idx < rawTokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(rawTokens[idx])) {
+          idx += 1;
         }
-        if (arg.startsWith('-C') && arg.length > 2) {
-          const dirArg = arg.slice(2);
-          const check = enforceWorktreePathIsolation(wtReal, path.resolve(effectiveCwd, dirArg));
-          if (!check.ok) {
-            return {
-              ok: false,
-              reason: `'git ${arg}' reaches outside the isolated worktree.`,
-            };
+      }
+      if (idx >= rawTokens.length) continue;
+
+      let bin = path.basename(rawTokens[idx]);
+      let args = rawTokens.slice(idx + 1);
+      if (win) {
+        // 4.5: case-insensitive builtins (`CD`, `Pushd`, `git.EXE`), both separators, `cd /d`, drive switches.
+        ({ bin, args } = windowsCommandWords(rawTokens[idx], args));
+        const drive = /^([a-zA-Z]):$/.exec(rawTokens[idx]);
+        if (drive && args.length === 0) {
+          if (!wtReal.toLowerCase().startsWith(`${drive[1].toLowerCase()}:`)) {
+            return { ok: false, reason: `Switching to drive ${drive[1].toUpperCase()}: leaves the isolated worktree and is not allowed.` };
           }
           continue;
         }
-        if (arg === '--git-dir' || arg === '--work-tree') {
-          const dirArg = args[i + 1] || '';
-          const check = enforceWorktreePathIsolation(wtReal, path.resolve(effectiveCwd, dirArg));
-          if (!check.ok) {
-            return {
-              ok: false,
-              reason: `'git ${arg} ${dirArg}' reaches outside the isolated worktree.`,
-            };
+        if (WINDOWS_CD_COMMANDS.has(bin)) {
+          args = args.filter((arg) => !/^(\/d|-path|-literalpath)$/i.test(arg));
+          const target = args[0];
+          if (target && WINDOWS_DYNAMIC_PATH.test(target)) {
+            return { ok: false, reason: `'${bin} ${target}' uses an environment variable and is not allowed in the isolated worktree.` };
           }
-          i += 1;
-          continue;
+          bin = bin === 'pushd' || bin === 'push-location' ? 'pushd' : 'cd';
         }
-        if (arg.startsWith('--git-dir=') || arg.startsWith('--work-tree=')) {
-          const dirArg = arg.slice(arg.indexOf('=') + 1);
-          const check = enforceWorktreePathIsolation(wtReal, path.resolve(effectiveCwd, dirArg));
-          if (!check.ok) {
-            return {
-              ok: false,
-              reason: `'git ${arg}' reaches outside the isolated worktree.`,
-            };
-          }
-          continue;
-        }
-        if (!arg.startsWith('-') && !gitSubcmd) {
-          gitSubcmd = arg;
+        if (bin === 'git' && args.some((arg, i) => (args[i - 1] === '-C' || args[i - 1] === '--git-dir' || args[i - 1] === '--work-tree' || /^(-C.|--git-dir=|--work-tree=)/.test(arg)) && WINDOWS_DYNAMIC_PATH.test(arg))) {
+          return { ok: false, reason: 'git with a directory taken from an environment variable is not allowed in the isolated worktree.' };
         }
       }
-      if (gitSubcmd === 'push') {
-        return {
-          ok: false,
-          reason: 'git push from an isolated worktree is not allowed (use the result card).',
-        };
-      }
-      if (gitSubcmd === 'worktree') {
-        return {
-          ok: false,
-          reason: 'Managing git worktrees from inside an isolated task is not allowed.',
-        };
-      }
-    }
 
-    // 3. ln -s <target> <link> confinement
-    if (bin === 'ln') {
-      const positional = args.filter((a) => !a.startsWith('-'));
-      if (positional.length >= 1) {
-        const rawTarget = positional[0];
-        const linkLocation = positional.length >= 2
-          ? path.resolve(effectiveCwd, positional[positional.length - 1])
-          : effectiveCwd;
-        const resolvedTarget = path.isAbsolute(rawTarget)
-          ? rawTarget
-          : path.resolve(path.dirname(linkLocation), rawTarget);
-        const check = enforceWorktreePathIsolation(wtReal, resolvedTarget);
-        if (!check.ok) {
+      // 1. cd / pushd confinement
+      if (bin === 'cd' || bin === 'pushd') {
+        const target = args[0] || '~';
+        if (target === '~' || target.startsWith('~/') || target === '-') {
           return {
             ok: false,
-            reason: `Creating a symlink to the outside path '${rawTarget}' in an isolated worktree is not allowed.`,
+            reason: `'${bin} ${target}' leaves the isolated worktree and is not allowed.`,
+          };
+        }
+        const nextAbs = path.resolve(effectiveCwd, target);
+        const check = enforceWorktreePathIsolation(wtReal, nextAbs);
+        if (!check.ok) {
+          return { ok: false, reason: check.reason };
+        }
+        effectiveCwd = check.resolvedPath;
+        continue;
+      }
+
+      // 2. git -C / --git-dir / --work-tree / push / worktree confinement
+      if (bin === 'git') {
+        let gitSubcmd: string | undefined;
+        for (let i = 0; i < args.length; i += 1) {
+          const arg = args[i];
+          if (arg === '-C') {
+            const dirArg = args[i + 1] || '';
+            const check = enforceWorktreePathIsolation(wtReal, path.resolve(effectiveCwd, dirArg));
+            if (!check.ok) {
+              return {
+                ok: false,
+                reason: `'git -C ${dirArg}' reaches outside the isolated worktree.`,
+              };
+            }
+            i += 1;
+            continue;
+          }
+          if (arg.startsWith('-C') && arg.length > 2) {
+            const dirArg = arg.slice(2);
+            const check = enforceWorktreePathIsolation(wtReal, path.resolve(effectiveCwd, dirArg));
+            if (!check.ok) {
+              return {
+                ok: false,
+                reason: `'git ${arg}' reaches outside the isolated worktree.`,
+              };
+            }
+            continue;
+          }
+          if (arg === '--git-dir' || arg === '--work-tree') {
+            const dirArg = args[i + 1] || '';
+            const check = enforceWorktreePathIsolation(wtReal, path.resolve(effectiveCwd, dirArg));
+            if (!check.ok) {
+              return {
+                ok: false,
+                reason: `'git ${arg} ${dirArg}' reaches outside the isolated worktree.`,
+              };
+            }
+            i += 1;
+            continue;
+          }
+          if (arg.startsWith('--git-dir=') || arg.startsWith('--work-tree=')) {
+            const dirArg = arg.slice(arg.indexOf('=') + 1);
+            const check = enforceWorktreePathIsolation(wtReal, path.resolve(effectiveCwd, dirArg));
+            if (!check.ok) {
+              return {
+                ok: false,
+                reason: `'git ${arg}' reaches outside the isolated worktree.`,
+              };
+            }
+            continue;
+          }
+          if (!arg.startsWith('-') && !gitSubcmd) {
+            gitSubcmd = arg;
+          }
+        }
+        if (gitSubcmd === 'push') {
+          return {
+            ok: false,
+            reason: 'git push from an isolated worktree is not allowed (use the result card).',
+          };
+        }
+        if (gitSubcmd === 'worktree') {
+          return {
+            ok: false,
+            reason: 'Managing git worktrees from inside an isolated task is not allowed.',
           };
         }
       }
-    }
 
-    // 4. Generic path-argument check against parent traversal (`..`), `~`, mainRepoRoot, and symlink traversal
-    for (const rawArg of args) {
-      if (!rawArg || rawArg.startsWith('-') || /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(rawArg)) {
-        continue;
+      // 3. ln -s <target> <link> confinement
+      if (bin === 'ln') {
+        const positional = args.filter((a) => !a.startsWith('-'));
+        if (positional.length >= 1) {
+          const rawTarget = positional[0];
+          const linkLocation = positional.length >= 2
+            ? path.resolve(effectiveCwd, positional[positional.length - 1])
+            : effectiveCwd;
+          const resolvedTarget = path.isAbsolute(rawTarget)
+            ? rawTarget
+            : path.resolve(path.dirname(linkLocation), rawTarget);
+          const check = enforceWorktreePathIsolation(wtReal, resolvedTarget);
+          if (!check.ok) {
+            return {
+              ok: false,
+              reason: `Creating a symlink to the outside path '${rawTarget}' in an isolated worktree is not allowed.`,
+            };
+          }
+        }
       }
-      // Strip redirection operators like `>../out` or `2>/tmp/x`
-      const cleanedArg = rawArg.replace(/^[0-9]*>>?|^<+/, '');
-      if (!cleanedArg) continue;
 
-      if (cleanedArg === '~' || cleanedArg.startsWith('~/')) {
-        return {
-          ok: false,
-          reason: `Accessing the home directory '${cleanedArg}' from an isolated worktree is not allowed.`,
-        };
-      }
+      // 4. Generic path-argument check against parent traversal (`..`), `~`, mainRepoRoot, and symlink traversal
+      for (const rawArg of args) {
+        if (!rawArg || rawArg.startsWith('-') || /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(rawArg)) {
+          continue;
+        }
+        // Strip redirection operators like `>../out` or `2>/tmp/x`
+        const cleanedArg = rawArg.replace(/^[0-9]*>>?|^<+/, '');
+        if (!cleanedArg) continue;
 
-      const looksLikePath =
-        cleanedArg === '..'
-        || cleanedArg.startsWith('../')
-        || cleanedArg.includes('/..')
-        || cleanedArg.startsWith('./')
-        || path.isAbsolute(cleanedArg);
+        if (cleanedArg === '~' || cleanedArg.startsWith('~/')) {
+          return {
+            ok: false,
+            reason: `Accessing the home directory '${cleanedArg}' from an isolated worktree is not allowed.`,
+          };
+        }
 
-      if (looksLikePath) {
-        // Allow /dev/null and Node/system binaries only if not referencing mainRepoRoot or escaping via ..
-        if (cleanedArg === '/dev/null') continue;
-        if (
+        const looksLikePath =
           cleanedArg === '..'
           || cleanedArg.startsWith('../')
           || cleanedArg.includes('/..')
-          || (mainReal && isInsideWorkspace(mainReal, path.resolve(effectiveCwd, cleanedArg)) && !isInsideWorkspace(wtReal, path.resolve(effectiveCwd, cleanedArg)))
-        ) {
-          const check = enforceWorktreePathIsolation(wtReal, path.resolve(effectiveCwd, cleanedArg));
-          if (!check.ok) {
-            return { ok: false, reason: check.reason };
+          || cleanedArg.startsWith('./')
+          || path.isAbsolute(cleanedArg);
+
+        if (looksLikePath) {
+          // Allow /dev/null and Node/system binaries only if not referencing mainRepoRoot or escaping via ..
+          if (cleanedArg === '/dev/null') continue;
+          if (
+            cleanedArg === '..'
+            || cleanedArg.startsWith('../')
+            || cleanedArg.includes('/..')
+            || (mainReal && isInsideWorkspace(mainReal, path.resolve(effectiveCwd, cleanedArg)) && !isInsideWorkspace(wtReal, path.resolve(effectiveCwd, cleanedArg)))
+          ) {
+            const check = enforceWorktreePathIsolation(wtReal, path.resolve(effectiveCwd, cleanedArg));
+            if (!check.ok) {
+              return { ok: false, reason: check.reason };
+            }
+          }
+        }
+
+        // If cleanedArg matches an existing symlink inside effectiveCwd that points outside wtReal, block it!
+        const candidateLocal = path.resolve(effectiveCwd, cleanedArg);
+        if (isInsideWorkspace(wtReal, candidateLocal) && fs.existsSync(candidateLocal)) {
+          const symCheck = enforceWorktreePathIsolation(wtReal, candidateLocal);
+          if (!symCheck.ok) {
+            return { ok: false, reason: symCheck.reason };
           }
         }
       }
-
-      // If cleanedArg matches an existing symlink inside effectiveCwd that points outside wtReal, block it!
-      const candidateLocal = path.resolve(effectiveCwd, cleanedArg);
-      if (isInsideWorkspace(wtReal, candidateLocal) && fs.existsSync(candidateLocal)) {
-        const symCheck = enforceWorktreePathIsolation(wtReal, candidateLocal);
-        if (!symCheck.ok) {
-          return { ok: false, reason: symCheck.reason };
-        }
-      }
     }
-  }
 
-  return { ok: true };
+    return { ok: true };
+  };
+
+  const parsed = checkSegments(analysis.segments);
+  if (!parsed.ok || !win) {
+    return parsed;
+  }
+  return checkSegments(windowsRawSegments(params.command));
 }
 
 const WORKTREE_PATH_TOOLS = new Set([
