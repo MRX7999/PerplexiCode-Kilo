@@ -17,6 +17,7 @@
 
 let platformOverride: NodeJS.Platform | undefined;
 let compatSetting: boolean | undefined;
+let compatFromSettingsFile: boolean | undefined;
 
 /** `process.platform`, or the value forced by a test. */
 export function currentPlatform(): NodeJS.Platform {
@@ -37,11 +38,19 @@ function envSwitch(): boolean | undefined {
 }
 
 /**
- * Value of the experimental switch on any platform: explicit setting (IDE setting, settings.json,
- * CLI flag) first, then `PCODE_WINDOWS_COMPAT`, then the default `true`.
+ * Value of the experimental switch on any platform. Precedence: explicit value (IDE setting or CLI
+ * flag), then `PCODE_WINDOWS_COMPAT`, then `windowsCompat` from settings.json, then the default `true`.
  */
 export function windowsCompatSetting(): boolean {
-  return compatSetting ?? envSwitch() ?? true;
+  return compatSetting ?? envSwitch() ?? compatFromSettingsFile ?? true;
+}
+
+/** Where the current value comes from, for `pcode doctor` and diagnostics. */
+export function windowsCompatSource(): 'setting' | 'env' | 'settings.json' | 'default' {
+  if (compatSetting !== undefined) { return 'setting'; }
+  if (envSwitch() !== undefined) { return 'env'; }
+  if (compatFromSettingsFile !== undefined) { return 'settings.json'; }
+  return 'default';
 }
 
 /** True only on Windows with the experimental compatibility layer switched on. */
@@ -49,9 +58,14 @@ export function windowsCompat(): boolean {
   return isWindows() && windowsCompatSetting();
 }
 
-/** Called by the extension (configuration) and the CLI (settings + flags). `undefined` clears it. */
+/** Called by the extension (VS Code setting) and the CLI (`--windows-compat` / `--no-windows-compat`). `undefined` clears it. */
 export function setWindowsCompat(enabled: boolean | undefined): void {
   compatSetting = enabled;
+}
+
+/** Called by `loadSettings()` with `windowsCompat` from `.perplexicode/settings.json` / `~/.perplexicode/settings.json`. */
+export function setWindowsCompatFromSettingsFile(enabled: boolean | undefined): void {
+  compatFromSettingsFile = enabled;
 }
 
 /** Tests only: pretend to run on another platform. `undefined` restores the real one. */

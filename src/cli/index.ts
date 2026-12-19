@@ -58,6 +58,7 @@ import {
   parseModelRouteEntries,
 } from '../core/modelRouting';
 import { cliStores, parseCookieInput } from '../core/nodeStores';
+import { setWindowsCompat, windowsCompatSetting } from '../core/platform';
 import { OpenAICompatibleProvider, openAIOptionsFromEnv } from '../core/openaiProvider';
 import { createPerplexityBackend } from '../core/perplexity';
 import {
@@ -163,6 +164,8 @@ export interface CliOptions {
   modelRoutes: string[];
   /** 4.1 Auto Skill. */
   autoSkills?: boolean;
+  /** 4.5 Experimental Windows compatibility layer: `--windows-compat` / `--no-windows-compat`. */
+  windowsCompat?: boolean;
   /** 4.2 Full Auto: only this flag turns it on; settings files in a repository cannot. */
   fullAuto?: boolean;
   skillAs?: string;
@@ -398,6 +401,8 @@ export function parseArgs(argv: string[]): CliOptions {
       case '--no-model-routing': options.modelRouting = false; break;
       case '--auto-skills': options.autoSkills = true; break;
       case '--no-auto-skills': options.autoSkills = false; break;
+      case '--windows-compat': options.windowsCompat = true; setWindowsCompat(true); break;
+      case '--no-windows-compat': options.windowsCompat = false; setWindowsCompat(false); break;
       case '--full-auto': options.fullAuto = true; break;
       case '--no-full-auto': options.fullAuto = false; break;
       case '--as': options.skillAs = value().trim(); break;
@@ -472,6 +477,9 @@ Options:
   --max-rpm <n>               per-account requests-per-minute cap (default: 12)
   -w, --worktree [name]       isolate the task in a detached git worktree from HEAD (blocks symlink & git -C escapes)
   --auto-skills               let the agent search ClawHub / skills.sh and install a skill (every install asks)
+  --no-windows-compat         Windows only: switch off the experimental compatibility layer (shell detection,
+                              UTF-8 console output, sh hooks) and run commands through cmd.exe as in 4.4;
+                              also PCODE_WINDOWS_COMPAT=0 or "windowsCompat": false in settings.json
   --full-auto                 never wait for a person: tools and commands run without approval, the agent answers
                               its own questions and installs clean skills it finds; deny rules, denied commands,
                               protected configs and secrets are refused instead of asked
@@ -810,6 +818,7 @@ async function buildSession(options: CliOptions, ui: SessionUi): Promise<Session
     crossModelReview: options.crossModelReview ?? settings.crossModelReview ?? false,
     crossModelReviewModel: options.crossModelReviewModel ?? settings.crossModelReviewModel,
     autoSkills: options.autoSkills ?? settings.autoSkills ?? false,
+    windowsCompat: windowsCompatSetting(),
     fullAuto: Boolean(options.fullAuto),
     skillRegistries: settings.skillRegistries,
     modelRouting: effectiveModelRouting,
