@@ -90,19 +90,30 @@ test('4.5 MCP: DPAPI helper uses ASCII pipes, handles BOM and refuses failed wri
   const store = new SystemKeychainMcpOAuthStore({ home, allowFileFallback: false, runner: async (exe, args, input) => {
     assert.match(exe, /powershell\.exe$/i);
     assert.ok(!args.join(' ').includes(tokens.accessToken));
-    const save = args.join(' ').includes('-AsPlainText');
+    assert.equal(args[2], '-EncodedCommand');
+    const script = Buffer.from(args[3], 'base64').toString('utf16le');
+    assert.ok(!script.includes(tokens.accessToken));
+    assert.match(script, /ReadLine\(\)/);
+    assert.match(input!, /\n$/);
+    const save = script.includes('-AsPlainText');
     if (save) {
-      encoded = input!;
+      encoded = input!.trim();
       assert.deepEqual(JSON.parse(Buffer.from(encoded, 'base64').toString('utf8')), tokens);
     } else {
-      assert.equal(input, '1234abcd');
+      assert.equal(input, '1234abcd\n');
     }
     return { code: 0, stdout: '\uFEFF' + (save ? '1234abcd' : encoded) + '\r\n', stderr: '' };
   } });
   await store.save('mcp', url, tokens);
   assert.equal((await store.get('mcp', url))?.clientId, tokens.clientId);
-  const blocked = new SystemKeychainMcpOAuthStore({ home, allowFileFallback: false, runner: async () => ({ code: 1, stdout: '', stderr: 'blocked' }) });
-  await assert.rejects(blocked.save('mcp', url, tokens), /fallback is disabled/);
+  const blocked = new SystemKeychainMcpOAuthStore({ home, allowFileFallback: false, runner: async () => ({
+    code: 1, stdout: '', stderr: 'PCODE_DPAPI: encrypt System.ArgumentException -1234\n' + tokens.accessToken,
+  }) });
+  await assert.rejects(blocked.save('mcp', url, tokens), (err: Error) => {
+    assert.match(err.message, /fallback is disabled.*PowerShell exit 1: PCODE_DPAPI: encrypt System.ArgumentException -1234/);
+    assert.ok(!err.message.includes(tokens.accessToken));
+    return true;
+  });
   assert.equal(fs.existsSync(path.join(home, '.perplexicode', 'mcp-oauth.json')), false);
 }));
 
