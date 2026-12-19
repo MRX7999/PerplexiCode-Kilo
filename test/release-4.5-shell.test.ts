@@ -1,7 +1,69 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 
 import { isWindows, setPlatformForTests, setWindowsCompat, windowsCompat } from '../src/core/platform';
+import { getModeBySlug } from '../src/agent/modes';
+import { buildSystemPrompt, defaultShellLine } from '../src/agent/prompts';
+import {
+  fullAutoCommandBlock,
+  globToRegex,
+  insertContent,
+  isBroadScanRoot,
+  isCommandAutoApproved,
+  isInsideWorkspace,
+  resolveWorkspacePath,
+  searchAndReplaceContent,
+  spawnShellCommand,
+  toPosixRelative,
+} from '../src/agent/tools';
+import {
+  activeShell,
+  activeShellKind,
+  codePageToEncoding,
+  createConsoleDecoder,
+  decodeConsoleOutput,
+  detectWindowsShell,
+  findGitBash,
+  findPwsh,
+  findWindowsPowerShell,
+  joinCmdLines,
+  killProcessTree,
+  mergeEnv,
+  setActiveShellForTests,
+  shellSpawnSpec,
+  ShellInfo,
+} from '../src/agent/winShell';
+
+/** Runs `fn` as if on Windows with the compatibility layer `compat`; always restores the overrides. */
+async function onWindows<T>(compat: boolean, fn: () => T | Promise<T>): Promise<T> {
+  try {
+    setPlatformForTests('win32');
+    setWindowsCompat(compat);
+    return await fn();
+  } finally {
+    setWindowsCompat(undefined);
+    setPlatformForTests(undefined);
+    setActiveShellForTests(undefined);
+  }
+}
+
+const GIT = 'C:\\Program Files\\Git';
+const FAKE_ENV: NodeJS.ProcessEnv = {
+  Path: `C:\\Windows\\System32;${GIT}\\cmd;C:\\Program Files\\PowerShell\\7`,
+  ProgramFiles: 'C:\\Program Files',
+  SystemRoot: 'C:\\Windows',
+  COMSPEC: 'C:\\Windows\\System32\\cmd.exe',
+};
+
+function existsIn(files: string[]): (file: string) => boolean {
+  const set = new Set(files.map((file) => file.toLowerCase()));
+  return (file) => set.has(file.toLowerCase());
+}
 
 test('4.5 (shell): platform override and experimental Windows compatibility switch', () => {
   try {
@@ -13,5 +75,311 @@ test('4.5 (shell): platform override and experimental Windows compatibility swit
   } finally {
     setWindowsCompat(undefined);
     setPlatformForTests(undefined);
+  }
+});
+
+test('4.5 (shell): shell detection order Git Bash > pwsh 7 > Windows PowerShell > cmd, never WSL bash', () => {
+  const all = [
+    `${GIT}\\cmd\\git.exe`, `${GIT}\\bin\\bash.exe`,
+    'C:\\Program Files\\PowerShell\\7\\pwsh.exe',
+    'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+    'C:\\Windows\\System32\\bash.exe',
+  ];
+  assert.deepEqual(detectWindowsShell({ env: FAKE_ENV, exists: existsIn(all) }), { kind: 'bash', path: `${GIT}\\bin\\bash.exe`, label: 'Git Bash (bash)' });
+  assert.equal(findGitBash(FAKE_ENV, existsIn(all)), `${GIT}\\bin\\bash.exe`);
+  // Only WSL bash in System32: not Git Bash.
+  const noGit = all.filter((file) => !file.startsWith(GIT));
+  assert.equal(findGitBash(FAKE_ENV, existsIn(noGit)), undefined);
+  assert.equal(detectWindowsShell({ env: FAKE_ENV, exists: existsIn(noGit) }).kind, 'pwsh');
+  assert.equal(findPwsh(FAKE_ENV, existsIn(noGit)), 'C:\\Program Files\\PowerShell\\7\\pwsh.exe');
+  const only51 = noGit.filter((file) => !file.includes('PowerShell\\7'));
+  assert.equal(detectWindowsShell({ env: FAKE_ENV, exists: existsIn(only51) }).kind, 'powershell');
+  assert.equal(findWindowsPowerShell(FAKE_ENV, existsIn(only51)), 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe');
+  assert.deepEqual(detectWindowsShell({ env: FAKE_ENV, exists: () => false }), { kind: 'cmd', path: 'C:\\Windows\\System32\\cmd.exe', label: 'cmd.exe' });
+  // Git found via standard location even when not on PATH; usr\bin\bash.exe fallback.
+  assert.equal(findGitBash({ ProgramFiles: 'C:\\Program Files' }, existsIn([`${GIT}\\usr\\bin\\bash.exe`])), `${GIT}\\usr\\bin\\bash.exe`);
+  // Git in a mingw64\bin PATH entry (portable git) and lowercase "path" variable.
+  assert.equal(findGitBash({ path: 'D:\\PortableGit\\mingw64\\bin' }, existsIn(['D:\\PortableGit\\mingw64\\bin\\git.exe', 'D:\\PortableGit\\bin\\bash.exe'])), 'D:\\PortableGit\\bin\\bash.exe');
+  // Explicit preference wins when available, is ignored when not.
+  assert.equal(detectWindowsShell({ env: FAKE_ENV, exists: existsIn(all), preferred: 'pwsh' }).kind, 'pwsh');
+  assert.equal(detectWindowsShell({ env: { ...FAKE_ENV, PCODE_WINDOWS_SHELL: 'cmd' }, exists: existsIn(all) }).kind, 'cmd');
+  assert.equal(detectWindowsShell({ env: FAKE_ENV, exists: existsIn(noGit), preferred: 'bash' }).kind, 'pwsh');
+  assert.equal(detectWindowsShell({ env: FAKE_ENV, exists: existsIn(all), preferred: 'C:\\Windows\\System32\\bash.exe' }).kind, 'bash');
+  assert.equal(detectWindowsShell({ env: FAKE_ENV, exists: existsIn(all), preferred: 'C:\\Windows\\System32\\bash.exe' }).path, `${GIT}\\bin\\bash.exe`);
+});
+
+test('4.5 (shell): activeShell is cmd.exe with compat OFF (4.4) and $SHELL on macOS/Linux', async () => {
+  await onWindows(false, () => {
+    assert.equal(activeShellKind(), 'cmd');
+    assert.equal(defaultShellLine(), 'cmd.exe');
+  });
+  if (process.platform !== 'win32') {
+    assert.equal(activeShellKind(), 'bash');
+    assert.equal(activeShell().path, process.env.SHELL || '/bin/zsh');
+    assert.equal(defaultShellLine(), process.env.SHELL || '/bin/zsh');
+  }
+});
+
+test('4.5 (shell): spawn specs per shell (cmd multi-line, UTF-8 preamble, PowerShell -EncodedCommand, CRLF)', async () => {
+  await onWindows(true, () => {
+    const cmd: ShellInfo = { kind: 'cmd', path: 'cmd.exe', label: 'cmd.exe' };
+    // cmd /c runs only the first line of its command line: lines are joined, ^ continues a line.
+    assert.equal(joinCmdLines('echo a\r\necho b ^\n  c\n\n'), 'echo a & echo b   c');
+    assert.deepEqual(shellSpawnSpec(cmd, 'echo "a b" && dir', false), { file: 'cmd.exe', args: ['/d', '/s', '/c', '"echo "a b" && dir"'], windowsVerbatimArguments: true });
+    assert.deepEqual(shellSpawnSpec(cmd, 'echo 1\necho 2', true).args, ['/d', '/s', '/c', '"chcp 65001>nul & echo 1 & echo 2"']);
+
+    for (const kind of ['pwsh', 'powershell'] as const) {
+      const spec = shellSpawnSpec({ kind, path: `${kind}.exe`, label: kind }, "Write-Output \"it's\" 'ok'\r\nexit 3", true);
+      assert.equal(spec.windowsVerbatimArguments, false);
+      assert.deepEqual(spec.args.slice(0, 6), ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand']);
+      const script = Buffer.from(spec.args[6], 'base64').toString('utf16le');
+      assert.match(script, /\[Console\]::OutputEncoding=\$pcodeUtf8/);
+      assert.match(script, /\$ProgressPreference='SilentlyContinue'/);
+      assert.ok(script.includes("Write-Output \"it's\" 'ok'\nexit 3\n"));
+      assert.ok(!script.includes('\r'));
+      assert.match(script, /exit \$LASTEXITCODE/);
+      const plain = Buffer.from(shellSpawnSpec({ kind, path: `${kind}.exe`, label: kind }, 'dir', false).args[6], 'base64').toString('utf16le');
+      assert.ok(!plain.includes('OutputEncoding'));
+    }
+
+    const bash = shellSpawnSpec({ kind: 'bash', path: `${GIT}\\bin\\bash.exe`, label: 'Git Bash' }, 'ls -la &&\r\necho done', true);
+    assert.deepEqual(bash, { file: `${GIT}\\bin\\bash.exe`, args: ['-c', 'chcp.com 65001 >/dev/null 2>&1; ls -la &&\necho done'], windowsVerbatimArguments: false });
+  });
+});
+
+test('4.5 (shell): Windows env merge is case-insensitive (PATH replaces Path, no duplicates)', async () => {
+  await onWindows(true, () => {
+    const merged = mergeEnv({ Path: 'C:\\a', Foo: '1' }, { PATH: 'C:\\b' }, { foo: undefined });
+    assert.deepEqual(merged, { PATH: 'C:\\b' });
+  });
+  if (process.platform !== 'win32') {
+    assert.deepEqual(mergeEnv({ Path: 'a' }, { PATH: 'b' }), { Path: 'a', PATH: 'b' });
+  }
+});
+
+test('4.5 (shell): killProcessTree uses taskkill /T /F on Windows', async () => {
+  await onWindows(true, () => {
+    const calls: string[][] = [];
+    let killed = 0;
+    killProcessTree({ pid: 4242, kill: () => { killed += 1; return true; } }, (file, args) => calls.push([file, ...args]));
+    assert.deepEqual(calls, [['taskkill', '/PID', '4242', '/T', '/F']]);
+    assert.equal(killed, 0);
+  });
+});
+
+test('4.5 (shell): console decoding keeps split UTF-8 characters and decodes OEM cp866 Cyrillic', async () => {
+  const utf8 = Buffer.from('Привет, мир ✓', 'utf8');
+  const decoder = createConsoleDecoder();
+  let text = '';
+  for (let i = 0; i < utf8.length; i += 1) {
+    text += decoder.write(utf8.subarray(i, i + 1));
+  }
+  text += decoder.end();
+  assert.equal(text, 'Привет, мир ✓');
+
+  const cp866 = Buffer.from([0x8f, 0xe0, 0xa8, 0xa2, 0xa5, 0xe2, 0x0d, 0x0a]); // "Привет\r\n" in cp866
+  assert.equal(codePageToEncoding(866), 'ibm866');
+  const oem = createConsoleDecoder({ oemFallback: true, encoding: 'ibm866' });
+  assert.equal(oem.write(cp866) + oem.end(), 'Привет\r\n');
+  await onWindows(true, () => {
+    assert.equal(decodeConsoleOutput(cp866, 'ibm866'), 'Привет\r\n');
+    assert.equal(decodeConsoleOutput(utf8, 'ibm866'), 'Привет, мир ✓');
+  });
+});
+
+class FakeChild extends EventEmitter {
+  stdout = new PassThrough();
+  stderr = new PassThrough();
+  pid = 777;
+  kill(): boolean {
+    return true;
+  }
+}
+
+test('4.5 (shell): spawnShellCommand on Windows passes shell, args, env and stdio; compat OFF keeps 4.4', async () => {
+  const shell: ShellInfo = { kind: 'bash', path: `${GIT}\\bin\\bash.exe`, label: 'Git Bash (bash)' };
+  await onWindows(true, async () => {
+    let seen: { file: string; args: string[]; options: Record<string, unknown> } | undefined;
+    const result = await spawnShellCommand('echo привет', 'C:\\proj', {
+      signal: new AbortController().signal,
+      timeoutMs: 0,
+      shell,
+      env: { PATH: 'C:\\bin' },
+      spawn: (file, args, options) => {
+        seen = { file, args, options: options as Record<string, unknown> };
+        const child = new FakeChild();
+        setImmediate(() => {
+          const bytes = Buffer.from('привет\r\n', 'utf8');
+          child.stdout.write(bytes.subarray(0, 3));
+          child.stdout.write(bytes.subarray(3));
+          child.emit('exit', 0);
+          child.emit('close', 0);
+        });
+        return child as never;
+      },
+    });
+    assert.equal(result.output, 'привет\n');
+    assert.equal(result.exitCode, 0);
+    assert.equal(seen?.file, shell.path);
+    assert.deepEqual(seen?.args, ['-c', 'chcp.com 65001 >/dev/null 2>&1; echo привет']);
+    assert.deepEqual(seen?.options.stdio, ['ignore', 'pipe', 'pipe']);
+    assert.equal(seen?.options.windowsHide, true);
+    assert.equal(seen?.options.detached, false);
+    const env = seen?.options.env as NodeJS.ProcessEnv;
+    assert.equal(Object.keys(env).filter((key) => key.toLowerCase() === 'path').length, 1);
+    assert.equal(env.PATH, 'C:\\bin');
+    assert.equal(env.CHERE_INVOKING, '1');
+    assert.equal(env.PYTHONIOENCODING, 'utf-8');
+  });
+
+  await onWindows(false, async () => {
+    let seen: { file: string; args: string[]; options: Record<string, unknown> } | undefined;
+    await spawnShellCommand('echo hi', 'C:\\proj', {
+      signal: new AbortController().signal,
+      timeoutMs: 0,
+      spawn: (file, args, options) => {
+        seen = { file, args, options: options as Record<string, unknown> };
+        const child = new FakeChild();
+        setImmediate(() => child.emit('close', 0));
+        return child as never;
+      },
+    });
+    assert.deepEqual(seen?.args, ['/d', '/s', '/c', '"echo hi"']);
+    assert.equal(seen?.options.windowsVerbatimArguments, true);
+    assert.equal(seen?.options.stdio, undefined);
+  });
+});
+
+test('4.5 (shell): timeout kills the tree and returns even if a background process keeps the pipes open', async () => {
+  await onWindows(true, async () => {
+    let killed = 0;
+    const started = Date.now();
+    const result = await spawnShellCommand('start server', 'C:\\proj', {
+      signal: new AbortController().signal,
+      timeoutMs: 50,
+      shell: { kind: 'cmd', path: 'cmd.exe', label: 'cmd.exe' },
+      killTree: () => { killed += 1; },
+      spawn: () => new FakeChild() as never, // never emits close
+    });
+    assert.equal(killed, 1);
+    assert.equal(result.timedOut, true);
+    assert.ok(Date.now() - started < 10_000);
+  });
+});
+
+test('4.5 (shell): Windows path helpers (drive casing, UNC, ~, file URIs, Git Bash /c/ paths, other drives)', async () => {
+  await onWindows(true, () => {
+    assert.equal(resolveWorkspacePath('C:\\Proj', 'src/a.ts'), 'C:\\Proj\\src\\a.ts');
+    assert.equal(resolveWorkspacePath('C:\\Proj', '"src\\Мой файл.ts"'), 'C:\\Proj\\src\\Мой файл.ts');
+    assert.equal(resolveWorkspacePath('C:\\Proj', '~\\notes\\a.md', 'C:\\Users\\Иван'), 'C:\\Users\\Иван\\notes\\a.md');
+    assert.equal(resolveWorkspacePath('C:\\Proj', '~/notes/a.md', 'C:\\Users\\Иван'), 'C:\\Users\\Иван\\notes\\a.md');
+    assert.equal(resolveWorkspacePath('C:\\Proj', 'file:///D:/x/y%20z.ts'), 'D:\\x\\y z.ts');
+    assert.equal(resolveWorkspacePath('C:\\Proj', '/d/work/a.ts'), 'D:\\work\\a.ts');
+    assert.equal(toPosixRelative('c:\\proj', 'C:\\Proj\\src\\a.ts'), 'src/a.ts');
+    assert.equal(toPosixRelative('C:\\Proj', 'C:\\Proj'), '.');
+    assert.equal(isInsideWorkspace('c:\\Proj', 'C:\\PROJ\\src\\a.ts'), true);
+    assert.equal(isInsideWorkspace('C:\\Proj', 'D:\\Proj\\a.ts'), false);
+    assert.equal(isInsideWorkspace('C:\\Proj', 'C:\\Project2\\a.ts'), false);
+    assert.equal(isInsideWorkspace('\\\\server\\share\\proj', '\\\\server\\share\\proj\\a.ts'), true);
+    assert.equal(isInsideWorkspace('\\\\server\\share\\proj', '\\\\other\\share\\proj\\a.ts'), false);
+    assert.equal(isBroadScanRoot('C:\\', 'C:\\Users\\x'), true);
+    assert.equal(isBroadScanRoot('c:\\users\\X\\', 'C:\\Users\\x'), true);
+    assert.equal(isBroadScanRoot('C:\\Users\\x\\proj', 'C:\\Users\\x'), false);
+    assert.ok(globToRegex('src\\**\\*.ts').test('src/a/b.ts'));
+  });
+  await onWindows(false, () => {
+    // Without the compat layer /d/work stays a path on the current drive (4.4).
+    assert.equal(resolveWorkspacePath('C:\\Proj', '/d/work/a.ts'), 'C:\\d\\work\\a.ts');
+  });
+});
+
+test('4.5 (shell): UTF-8 BOM stays at the start for insert_content and search_and_replace', () => {
+  const bom = '\uFEFFline1\r\nline2\r\n';
+  assert.equal(insertContent(bom, 1, 'line0'), '\uFEFFline0\r\nline1\r\nline2\r\n');
+  const replaced = searchAndReplaceContent(bom, { search: '^line1', replace: 'first', useRegex: true });
+  assert.equal(replaced.content, '\uFEFFfirst\r\nline2\r\n');
+  assert.equal(replaced.replacements, 1);
+});
+
+test('4.5 (shell): Windows approval wiring (cmd /c wrappers, case-insensitive exe, RunAs elevation)', async () => {
+  await onWindows(true, () => {
+    assert.ok(fullAutoCommandBlock('cmd /c GIT.EXE push', ['*'], ['git push']));
+    assert.ok(fullAutoCommandBlock('Start-Process powershell -Verb RunAs', ['*'], []));
+    assert.equal(isCommandAutoApproved('Start-Process powershell -Verb RunAs', ['*'], []), false);
+    assert.equal(fullAutoCommandBlock('git status', ['*'], ['git push']), undefined);
+  });
+});
+
+test('4.5 (shell): system prompt states the active Windows shell and its syntax rules (compat only)', async () => {
+  const settings = { diffEnabled: true, language: 'auto', modeInstructions: {}, customInstructions: '' } as never;
+  const build = () => buildSystemPrompt({ mode: getModeBySlug('code')!, cwd: 'C:\\proj', settings, rules: '', webSearch: false });
+  const cases: Array<[ShellInfo, RegExp]> = [
+    [{ kind: 'bash', path: `${GIT}\\bin\\bash.exe`, label: 'Git Bash (bash)' }, /Git Bash \(bash from Git for Windows, not WSL\)/],
+    [{ kind: 'pwsh', path: 'C:\\Program Files\\PowerShell\\7\\pwsh.exe', label: 'PowerShell 7 (pwsh)' }, /\$env:NAME/],
+    [{ kind: 'powershell', path: 'powershell.exe', label: 'Windows PowerShell 5.1' }, /&& and \|\| do NOT exist in 5\.1/],
+    [{ kind: 'cmd', path: 'C:\\Windows\\System32\\cmd.exe', label: 'cmd.exe' }, /set NAME=value and %NAME%/],
+  ];
+  for (const [shell, rule] of cases) {
+    await onWindows(true, () => {
+      setActiveShellForTests(shell);
+      const prompt = build();
+      assert.ok(prompt.includes(`Default Shell: ${shell.label} (${shell.path.split('\\').join('/')})`), prompt.slice(-1500));
+      assert.match(prompt, /WINDOWS SHELL RULES/);
+      assert.match(prompt, rule);
+    });
+  }
+  await onWindows(false, () => {
+    const prompt = build();
+    assert.ok(prompt.includes('Default Shell: cmd.exe\n'));
+    assert.ok(!prompt.includes('WINDOWS SHELL RULES'));
+  });
+  if (process.platform !== 'win32') {
+    assert.ok(!build().includes('WINDOWS SHELL RULES'));
+  }
+});
+
+// Real Windows only (GitHub Actions windows-latest has Git Bash, pwsh 7, Windows PowerShell and cmd):
+// quoting, Cyrillic output, exit codes and multi-line commands through every shell that is installed.
+test('4.5 (shell): real Windows shells run quoting, Cyrillic, exit codes and multi-line commands', { skip: process.platform !== 'win32' }, async () => {
+  const shells: ShellInfo[] = [];
+  const bash = findGitBash();
+  if (bash) shells.push({ kind: 'bash', path: bash, label: 'Git Bash' });
+  const pwsh = findPwsh();
+  if (pwsh) shells.push({ kind: 'pwsh', path: pwsh, label: 'pwsh' });
+  const ps = findWindowsPowerShell();
+  if (ps) shells.push({ kind: 'powershell', path: ps, label: 'powershell' });
+  shells.push({ kind: 'cmd', path: process.env.COMSPEC || 'cmd.exe', label: 'cmd.exe' });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcode shell Тест-'));
+  const scripts: Record<ShellInfo['kind'], { echo: string; fail: string; multi: string; env: string }> = {
+    bash: { echo: `echo "Привет мир" 'single'`, fail: 'echo before; exit 3', multi: 'echo one\necho two', env: 'export PCODE_T=ok && echo "v=$PCODE_T"' },
+    pwsh: { echo: `Write-Output "Привет мир" 'single'`, fail: 'Write-Output before; exit 3', multi: 'Write-Output one\nWrite-Output two', env: `$env:PCODE_T = 'ok'; Write-Output "v=$env:PCODE_T"` },
+    powershell: { echo: `Write-Output "Привет мир" 'single'`, fail: 'Write-Output before; exit 3', multi: 'Write-Output one\nWrite-Output two', env: `$env:PCODE_T = 'ok'; Write-Output "v=$env:PCODE_T"` },
+    cmd: { echo: 'echo Привет мир single', fail: 'echo before & exit /b 3', multi: 'echo one\necho two', env: 'set PCODE_T=ok&& call echo v=%PCODE_T%' },
+  };
+  try {
+    for (const shell of shells) {
+      await onWindows(true, async () => {
+        const run = (command: string) => spawnShellCommand(command, dir, { signal: new AbortController().signal, timeoutMs: 60_000, shell });
+        const echo = await run(scripts[shell.kind].echo);
+        assert.equal(echo.exitCode, 0, `${shell.kind}: ${echo.output}`);
+        assert.match(echo.output, /Привет мир/, `${shell.kind}: ${JSON.stringify(echo.output)}`);
+        assert.match(echo.output, /single/);
+        const fail = await run(scripts[shell.kind].fail);
+        assert.equal(fail.exitCode, 3, `${shell.kind}: ${fail.output}`);
+        assert.match(fail.output, /before/);
+        const multi = await run(scripts[shell.kind].multi);
+        assert.match(multi.output, /one[\s\S]*two/, `${shell.kind}: ${multi.output}`);
+        const env = await run(scripts[shell.kind].env);
+        assert.match(env.output, /v=ok/, `${shell.kind}: ${env.output}`);
+        // No stdin: a prompt fails fast instead of waiting for the timeout.
+        if (shell.kind === 'pwsh' || shell.kind === 'powershell') {
+          const read = await run('Read-Host "name"');
+          assert.notEqual(read.exitCode, 0);
+          assert.equal(read.timedOut, false);
+        }
+      });
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

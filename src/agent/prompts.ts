@@ -2,6 +2,8 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { getToolsForMode, ModeConfig, MODES, TOOL_GROUPS } from './modes';
+import { isWindows, windowsCompat } from '../core/platform';
+import { activeShell, windowsShellPromptRules } from './winShell';
 
 export interface ApiMessage {
   role: 'user' | 'assistant';
@@ -370,6 +372,18 @@ AUTO SKILL
 `;
 }
 
+/**
+ * The shell execute_command really uses. On Windows that is never $SHELL (set when VS Code was
+ * started from Git Bash/MSYS, while 4.4 still ran cmd.exe): it is the detected shell (compat ON) or cmd.exe.
+ */
+export function defaultShellLine(): string {
+  if (isWindows()) {
+    const shell = activeShell();
+    return windowsCompat() ? `${shell.label} (${shell.path.split('\\').join('/')})` : shell.label;
+  }
+  return process.env.SHELL || '/bin/zsh';
+}
+
 export function buildSystemPrompt(options: {
   mode: ModeConfig;
   cwd: string;
@@ -477,8 +491,8 @@ ${editRestriction && Array.isArray(editRestriction) && editRestriction[1].fileRe
 SYSTEM INFORMATION
 
 Operating System: ${os.type()} ${os.release()} (${process.platform} ${process.arch})
-Default Shell: ${process.env.SHELL || (process.platform === 'win32' ? 'cmd.exe' : '/bin/zsh')}
-Home Directory: ${os.homedir().split(path.sep).join('/')}
+Default Shell: ${defaultShellLine()}
+${tools.includes('execute_command') && windowsCompat() ? `\nWINDOWS SHELL RULES (follow exactly; commands in another shell's syntax fail)\n${windowsShellPromptRules(activeShell())}\n\n` : ''}Home Directory: ${os.homedir().split(path.sep).join('/')}
 Current Workspace Directory: ${cwd.split(path.sep).join('/')}
 ${instructions ? `
 ====
