@@ -466,6 +466,12 @@ test('4.5 (shell): real Windows shells run quoting, Cyrillic, exit codes and mul
       { name: 'native-cyrillic', command: `node -e "console.log('Привет')"`, verify: (r) => /Привет/.test(r.output) },
       // msys2 argv re-parsing must not touch the command: quotes, backslashes, globs, braces, heredoc.
       { name: 'msys-argv', command: `printf '%s|' '{"a":"C:\\x"}' "*" '{a,b}' "~"; echo`, verify: (r) => r.output.includes('{"a":"C:\\x"}|*|{a,b}|~|') },
+      // Byte-for-byte what the same line prints under real bash on Linux (expected values computed there).
+      { name: "linux-parity-printf-json-backslashes", command: "printf '%s\\n' '{\"p\":\"C:\\\\Users\\\\x\"}'", verify: (r) => r.exitCode === 0 && r.output === "{\"p\":\"C:\\\\Users\\\\x\"}\n" },
+      { name: "linux-parity-escaped-dquotes", command: "echo \"a \\\"b\\\" c\"", verify: (r) => r.exitCode === 0 && r.output === "a \"b\" c\n" },
+      { name: "linux-parity-squote-concat", command: "echo 'it'\"'\"'s'", verify: (r) => r.exitCode === 0 && r.output === "it's\n" },
+      { name: "linux-parity-glob-brace", command: "echo '*.md' {a,b}", verify: (r) => r.exitCode === 0 && r.output === "*.md a b\n" },
+      { name: "linux-parity-node-argv", command: "node -e \"console.log(JSON.stringify(process.argv.slice(1)))\" 'a b' \"c\\\\d\"", verify: (r) => r.exitCode === 0 && r.output === "[\"a b\",\"c\\\\d\"]\n" },
       { name: 'heredoc', command: "cat <<'EOF'\nline \\ $HOME\nEOF", verify: (r) => r.output.includes('line \\ $HOME') },
     ],
     pwsh: ps1(),
