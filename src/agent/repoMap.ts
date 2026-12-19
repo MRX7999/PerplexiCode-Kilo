@@ -1,7 +1,10 @@
 import * as cp from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
+import { isWindows } from '../core/platform';
 import { IGNORED_DIRS, isBroadScanRoot, toPosixRelative } from './tools';
+
+const IGNORED_DIRS_LOWER = new Set([...IGNORED_DIRS].map((d) => d.toLowerCase()));
 
 export interface RepoSymbol {
   kind: 'function' | 'class' | 'interface' | 'type' | 'enum' | 'const' | 'method' | 'struct' | 'trait';
@@ -72,7 +75,7 @@ const RESOLVE_SUFFIXES = [
 const MAX_FILE_BYTES = 256 * 1024;
 
 export function isTestFilePath(relPath: string): boolean {
-  const lower = relPath.toLowerCase();
+  const lower = relPath.replace(/\\/g, '/').toLowerCase();
   const base = path.posix.basename(lower);
   if (
     lower.startsWith('test/')
@@ -102,8 +105,11 @@ function normalizeRel(cwd: string, candidate?: string): string | undefined {
   if (!candidate || !candidate.trim()) {
     return undefined;
   }
-  const cleaned = candidate.trim().replace(/^@\//, '');
-  const abs = path.isAbsolute(cleaned) ? cleaned : path.resolve(cwd, cleaned);
+  const cleaned = candidate.trim().replace(/^@[/\\]/, '');
+  const isWinAbs = /^[a-zA-Z]:[\\/]/.test(cleaned);
+  const abs = (path.isAbsolute(cleaned) || isWinAbs)
+    ? cleaned
+    : path.resolve(cwd, cleaned.replace(/\\/g, '/'));
   const rel = toPosixRelative(cwd, abs);
   return rel.startsWith('..') ? undefined : rel;
 }
@@ -127,8 +133,9 @@ export function extractSymbolsAndImports(relPath: string, content: string): {
   symbols: RepoSymbol[];
   rawImports: string[];
 } {
-  const ext = path.posix.extname(relPath).toLowerCase();
-  const lines = content.split(/\r?\n/);
+  const ext = path.posix.extname(relPath.replace(/\\/g, '/')).toLowerCase();
+  const cleanContent = content.startsWith('\uFEFF') ? content.slice(1) : content;
+  const lines = cleanContent.split(/\r?\n/);
   const symbols: RepoSymbol[] = [];
   const seenSymbols = new Set<string>();
   const rawImports = new Set<string>();
@@ -408,7 +415,8 @@ function collectSourceFiles(cwd: string, maxFiles: number, maxDirs = 2000, budge
       }
       const abs = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        if (!IGNORED_DIRS.has(entry.name)) {
+        const ignored = isWindows() ? IGNORED_DIRS_LOWER.has(entry.name.toLowerCase()) : IGNORED_DIRS.has(entry.name);
+        if (!ignored) {
           queue.push(abs);
         }
         continue;
@@ -453,7 +461,7 @@ export function detectGitChangedFiles(cwd: string): string[] {
     return [];
   }
   try {
-    const statusOut = cp.execFileSync('git', ['status', '--porcelain', '-uall'], {
+    const statusOut = cp.execFileSync('git', ['-c', 'core.quotepath=false', 'status', '--porcelain', '-uall'], {
       cwd,
       encoding: 'utf8',
       timeout: 1500,
@@ -468,7 +476,7 @@ export function detectGitChangedFiles(cwd: string): string[] {
       const target = filePart.includes(' -> ') ? filePart.split(' -> ').pop()!.trim() : filePart;
       const unquoted = target.replace(/^"|"$/g, '');
       if (unquoted) {
-        changed.add(unquoted.split(path.sep).join('/'));
+        changed.add(unquoted.replace(/\\/g, '/'));
       }
     }
     return [...changed];
@@ -477,16 +485,27 @@ export function detectGitChangedFiles(cwd: string): string[] {
   }
 }
 
-function resolveRelativeImport(fromRel: string, spec: string, allFilesSet: Set<string>): string | undefined {
+function resolveRelativeImport(
+  fromRel: string,
+  spec: string,
+  allFilesSet: Set<string>,
+  lowerToCanonical?: Map<string, string>
+): string | undefined {
+  const matchFile = (candidate: string): string | undefined => {
+    if (allFilesSet.has(candidate)) {
+      return candidate;
+    }
+    return lowerToCanonical?.get(candidate.toLowerCase());
+  };
   if (spec.startsWith('.')) {
     const baseDir = path.posix.dirname(fromRel);
     const joined = path.posix.normalize(path.posix.join(baseDir, spec));
     const stripped = joined.replace(/\.(js|mjs|cjs)$/i, '');
     for (const candidateBase of [joined, stripped]) {
       for (const suffix of RESOLVE_SUFFIXES) {
-        const candidate = `${candidateBase}${suffix}`;
-        if (allFilesSet.has(candidate)) {
-          return candidate;
+        const matched = matchFile(`${candidateBase}${suffix}`);
+        if (matched) {
+          return matched;
         }
       }
     }
@@ -496,8 +515,9 @@ function resolveRelativeImport(fromRel: string, spec: string, allFilesSet: Set<s
   if (/^[A-Za-z_][A-Za-z0-9_.]*$/.test(spec)) {
     const slashPath = spec.replace(/\./g, '/');
     for (const candidate of [`${slashPath}.py`, `src/${slashPath}.py`, `${slashPath}/__init__.py`]) {
-      if (allFilesSet.has(candidate)) {
-        return candidate;
+      const matched = matchFile(candidate);
+      if (matched) {
+        return matched;
       }
     }
   }
@@ -549,17 +569,26 @@ export async function buildRepoMap(options: RepoMapOptions): Promise<RepoMapResu
   }
   const relFiles = collectSourceFiles(options.cwd, maxFilesScan, options.maxDirsScan, options.scanBudgetMs);
   const allFilesSet = new Set(relFiles);
+  const lowerToCanonical = isWindows()
+    ? new Map<string, string>(relFiles.map((rel) => [rel.toLowerCase(), rel]))
+    : undefined;
+  const canonicalize = (rel: string | undefined): string | undefined => {
+    if (!rel) {
+      return undefined;
+    }
+    return lowerToCanonical?.get(rel.toLowerCase()) ?? rel;
+  };
 
-  const activeFile = normalizeRel(options.cwd, options.activeFile);
+  const activeFile = canonicalize(normalizeRel(options.cwd, options.activeFile));
   const openSet = new Set(
     (options.openFiles || [])
-      .map((f) => normalizeRel(options.cwd, f))
+      .map((f) => canonicalize(normalizeRel(options.cwd, f)))
       .filter((f): f is string => Boolean(f))
   );
   const rawChanged = options.changedFiles ?? detectGitChangedFiles(options.cwd);
   const changedSet = new Set(
     rawChanged
-      .map((f) => normalizeRel(options.cwd, f))
+      .map((f) => canonicalize(normalizeRel(options.cwd, f)))
       .filter((f): f is string => Boolean(f))
   );
   const queryTokens = extractQueryTokens(options.queryText);
@@ -578,7 +607,7 @@ export async function buildRepoMap(options: RepoMapOptions): Promise<RepoMapResu
     const { symbols, rawImports } = extractSymbolsAndImports(rel, content);
     const resolvedImports: string[] = [];
     for (const spec of rawImports) {
-      const target = resolveRelativeImport(rel, spec, allFilesSet);
+      const target = resolveRelativeImport(rel, spec, allFilesSet, lowerToCanonical);
       if (target && target !== rel && !resolvedImports.includes(target)) {
         resolvedImports.push(target);
       }

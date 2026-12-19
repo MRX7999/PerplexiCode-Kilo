@@ -1,10 +1,10 @@
-import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import type { PersistedTask } from '../agent/types';
 import { scrubSecretsFromText } from './diagnostics';
 import { CoreEvent, TimedCoreEvent } from './types';
+import { atomicWriteFileSync, sameWorkspacePath, sanitizeWindowsFileName } from './winFs';
 
 /**
  * Durable sessions shared by the extension and the CLI.
@@ -51,15 +51,7 @@ export class SessionJournal {
 
   /** Atomic snapshot: write to a temp file, fsync, rename (scrubbing accidental auth tokens). */
   snapshot(task: PersistedTask): void {
-    const tmp = `${this.snapshotFile}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
-    const fd = fs.openSync(tmp, 'w', 0o600);
-    try {
-      fs.writeSync(fd, scrubSecretsFromText(JSON.stringify(task)));
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    fs.renameSync(tmp, this.snapshotFile);
+    atomicWriteFileSync(this.snapshotFile, scrubSecretsFromText(JSON.stringify(task)), { mode: 0o600 });
   }
 
   /**
@@ -129,7 +121,7 @@ export function listSessions(options: { dir?: string; workspace?: string; includ
   for (const name of files) {
     const snapshot = SessionJournal.loadSnapshot(name.slice(0, -5), dir);
     if (!snapshot) continue;
-    if (options.workspace && path.resolve(snapshot.workspace) !== path.resolve(options.workspace)) continue;
+    if (options.workspace && !sameWorkspacePath(snapshot.workspace, options.workspace)) continue;
     if (!options.includeSubtasks && snapshot.parentId) continue;
     out.push({
       id: snapshot.id,
@@ -271,7 +263,7 @@ function redactEvent(event: TimedCoreEvent): TimedCoreEvent {
 }
 
 function safeId(id: string): string {
-  return id.replace(/[^A-Za-z0-9_-]/g, '_');
+  return sanitizeWindowsFileName(id.replace(/[^A-Za-z0-9_-]/g, '_'), 'session');
 }
 
 function countLines(file: string): number {

@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { loadMcpServers } from '../src/core/mcp';
 import { buildMcpCatalogConfig, installMcpCatalogEntry } from '../src/core/mcpCatalog';
 import { readMcpCredentialSpec } from '../src/core/mcpCredentials';
-import { SystemKeychainMcpOAuthStore } from '../src/core/mcpOAuth';
+import { keychainChildEnv, SystemKeychainMcpOAuthStore } from '../src/core/mcpOAuth';
 import { setPlatformForTests, setWindowsCompat } from '../src/core/platform';
 import { installResolvedSkill, parseSkillSource, readSkillLock, resolveSkillSource, safeRelativePath, skillLockPath } from '../src/core/skillSources';
 import { mergeSpawnEnv, windowsSpawnSpec } from '../src/core/winSpawn';
@@ -82,6 +82,14 @@ test('4.5 MCP: BOM configs, Windows project aliases and opt-in path syntax only 
   assert.equal(legacy.cwd, spec.cwd);
   assert.deepEqual(legacy.args, ['D:\\apps', '%Tools%']);
 }));
+
+test('4.5 MCP: Windows PowerShell 5.1 does not inherit pwsh 7 module paths', () => {
+  const env = { PSModulePath: 'pwsh7', psmodulePATH: 'duplicate', Path: 'keep' };
+  assert.deepEqual(keychainChildEnv('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\PowerShell.EXE', env), { Path: 'keep' });
+  assert.deepEqual(keychainChildEnv('powershell.exe', env), { Path: 'keep' });
+  assert.equal(keychainChildEnv('pwsh.exe', env), env);
+  assert.equal(env.PSModulePath, 'pwsh7');
+});
 
 test('4.5 MCP: DPAPI helper uses ASCII pipes, handles BOM and refuses failed writes without fallback', () => onWindows(async (home) => {
   const url = 'https://example.org';

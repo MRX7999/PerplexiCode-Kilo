@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import type { Memento } from 'vscode';
+import { atomicWriteFile, sanitizeWindowsFileName } from '../core/winFs';
 import { HistoryItem, PersistedTask } from './types';
 
 const HISTORY_KEY = 'perplexicode.agent.history';
@@ -82,21 +83,7 @@ export class TaskStore {
     }
     await fs.promises.mkdir(this.dir, { recursive: true });
     const target = this.file(id);
-    const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
-    await fs.promises.writeFile(tmp, JSON.stringify(task), 'utf8');
-    try {
-      await fs.promises.rename(tmp, target);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      // On Windows, rename over an existing file can fail with EPERM/EBUSY/EEXIST if antivirus or another handle reads it.
-      if (process.platform === 'win32' && (code === 'EPERM' || code === 'EBUSY' || code === 'EEXIST')) {
-        await fs.promises.copyFile(tmp, target);
-        await fs.promises.rm(tmp, { force: true }).catch(() => undefined);
-      } else {
-        await fs.promises.rm(tmp, { force: true }).catch(() => undefined);
-        throw err;
-      }
-    }
+    await atomicWriteFile(target, JSON.stringify(task));
 
     const item: HistoryItem = {
       id: task.id,
@@ -117,6 +104,7 @@ export class TaskStore {
   }
 
   private file(id: string): string {
-    return path.join(this.dir, `${id.replace(/[^a-zA-Z0-9_-]/g, '')}.json`);
+    const cleaned = id.replace(/[^a-zA-Z0-9_-]/g, '');
+    return path.join(this.dir, `${sanitizeWindowsFileName(cleaned, 'task')}.json`);
   }
 }
