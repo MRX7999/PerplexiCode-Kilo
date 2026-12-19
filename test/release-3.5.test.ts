@@ -1087,7 +1087,7 @@ test('F07: install.sh and install.ps1 verify VSIX SHA256 against SHA256SUMS.txt 
 
   const ps1Source = fs.readFileSync(path.resolve(process.cwd(), 'scripts', 'install.ps1'), 'utf8');
   assert.match(ps1Source, /SHA256SUMS\.txt/);
-  assert.match(ps1Source, /Get-FileHash\s+-Path\s+\$TargetFile\s+-Algorithm\s+SHA256/);
+  assert.match(ps1Source, /Get-FileHash\s+-(?:Literal)?Path\s+\$TargetFile\s+-Algorithm\s+SHA256/);
   assert.match(ps1Source, /SHA256 mismatch/);
 });
 
