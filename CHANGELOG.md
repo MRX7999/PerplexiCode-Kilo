@@ -27,7 +27,8 @@ All notable changes to PerplexiCode Kilo. Versions follow [Semantic Versioning](
 ### Security
 - **Rules could be bypassed with Windows spellings.** `permissions.deny` / `permissions.ask` rules, denied prefixes and the `sudo` check now see through `GIT.EXE push`, quoted or caret-escaped program names, `cmd /c "…"`, `powershell -Command`, `pwsh -EncodedCommand` and `wsl …`; elevation through `runas`, `gsudo` or `Start-Process -Verb RunAs` is treated like `sudo`. These checks do not depend on the compatibility switch.
 - **Protected files.** Agent, MCP and hook configs can no longer be reached as `.MCP.JSON.`, `.CLAUDE\…`, through 8.3 short names or alternate data streams (`file::$DATA`); path rules understand drive letters, UNC and `\\?\` paths.
-- **Worktree confinement.** `git -C C:\other`, `cd ..\..`, `cd /d D:\`, `pushd`, `Set-Location` and similar spellings can no longer take a subagent out of its isolated worktree.
+- **Worktree confinement.** `git -C C:\other`, `cd ..\..`, `cd /d D:\`, `pushd`, `Set-Location`, `$env:GIT_DIR = …`, `mklink` / `New-Item -ItemType Junction` pointing outside and similar spellings can no longer take a subagent out of its isolated worktree. On every platform, working-directory options (`--prefix`, `--cwd`, `--dir`, `--directory`, `--chdir`, `--working-directory`, `-C` of `make` / `tar` / `npm` / `pnpm`, including the `--opt=value` form) are now checked like `git -C`; before, `npm --prefix=../..` passed.
+- **Project mode.** A file open from another drive or a network share is no longer picked for upload as part of the workspace.
 - **Project mode upload filter.** Secret files under backslash paths, `.aws\credentials`, `_netrc` and `.ppk` keys are excluded from uploads.
 - **Diagnostics bundle.** The Windows user name in `C:\Users\<name>\…` paths is redacted.
 
