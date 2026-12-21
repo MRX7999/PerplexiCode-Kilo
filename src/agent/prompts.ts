@@ -4,6 +4,7 @@ import * as path from 'path';
 import { getToolsForMode, ModeConfig, MODES, TOOL_GROUPS } from './modes';
 import { isWindows, windowsCompat } from '../core/platform';
 import { activeShell, windowsShellPromptRules } from './winShell';
+import { truncateHead } from '../core/messageBudget';
 
 export interface ApiMessage {
   role: 'user' | 'assistant';
@@ -21,7 +22,7 @@ export interface PromptSettings {
 
 const TOOL_DOCS: Record<string, string> = {
   read_file: `## read_file
-Read a file. Output is prefixed with line numbers ("12 | code") which are NOT part of the file. Large files are truncated; read ranges with start_line/end_line.
+Read a file. Output is prefixed with line numbers ("12 | code") which are NOT part of the file. Output is paged: one call returns at most one page (about 8 000 characters) and ends with the start_line to continue from. Read large files page by page or jump with search_files; never expect a whole large file in one result.
 Parameters:
 - path: (required) path relative to the workspace root
 - start_line: (optional) 1-based first line
@@ -477,6 +478,7 @@ RULES
 
 - The project base directory is: ${cwd.split(path.sep).join('/')}
 - All file paths are relative to that directory. You cannot cd into another directory to complete a task; use the cwd parameter of execute_command instead.
+- Every message to you is limited to about 40 000 characters. Large content (long rules, tool outputs, pasted logs) arrives as an outline plus its beginning and a file path; read the rest with read_file start_line/end_line instead of asking for everything at once.
 - Before editing a file you have not seen, read it. When editing, preserve the existing code style and indentation.
 - ${settings.diffEnabled ? 'For existing files prefer apply_diff (targeted edits) or insert_content; use write_to_file for new files or complete rewrites.' : 'Use write_to_file with the complete content for every change.'}
 ${editRestriction && Array.isArray(editRestriction) && editRestriction[1].fileRegex ? `- In this mode you may only edit files matching ${editRestriction[1].fileRegex} (${editRestriction[1].description || 'restricted'}). Switch mode to edit other files.\n` : ''}- Never write placeholder or truncated code. Never output line numbers inside file content.
@@ -554,8 +556,14 @@ export function buildFullPrompt(systemPrompt: string, messages: ApiMessage[], ma
 }
 
 /** Prompt for a follow-up inside an existing Perplexity thread (system prompt already sent). */
-export function buildFollowUpPrompt(latest: ApiMessage, toolsReminder: string): string {
-  return `${latest.content}\n\n(Reminder: you are the coding agent from the first message of this thread. ${toolsReminder} Use at most one tool per message, as raw XML without code fences.)`;
+export function buildFollowUpPrompt(latest: ApiMessage, toolsReminder: string, maxChars = Number.POSITIVE_INFINITY): string {
+  const reminder = `\n\n(Reminder: you are the coding agent from the first message of this thread. ${toolsReminder} Use at most one tool per message, as raw XML without code fences.)`;
+  // 4.5.1: a follow-up used to carry the latest message unbounded; one Perplexity message holds ~40 000 chars.
+  const room = Math.max(2_000, maxChars - reminder.length);
+  const body = latest.content.length > room
+    ? truncateHead(latest.content, room, (cut) => `[... message cut at line ${cut.lastLine} of ${cut.totalLines} to fit one Perplexity message; re-run the tool with a narrower range (read_file start_line/end_line) for the rest ...]`)
+    : latest.content;
+  return `${body}${reminder}`;
 }
 
 export function truncateMiddle(text: string, maxChars: number): string {

@@ -107,6 +107,12 @@ export interface AgentSettings {
   webSearch: 'auto' | 'always' | 'never';
   contextStrategy: 'auto' | 'full' | 'thread';
   maxPromptChars: number;
+  /** 4.5.1: hard limit of one Perplexity chat message (default 40 000). */
+  messageCharLimit?: number;
+  /** 4.5.1: one tool result / read_file page (default 8 000, ≤ 20% of the prompt). */
+  toolResultMaxChars?: number;
+  /** 4.5.1: inline budget for project rules and instructions (default 6 000, ≤ 15% of the prompt). */
+  rulesInlineMaxChars?: number;
   language: string;
   customInstructions: string;
   modeInstructions: Record<string, string>;

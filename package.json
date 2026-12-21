@@ -2,7 +2,7 @@
   "name": "perplexicode-kilo",
   "displayName": "PerplexiCode Kilo",
   "description": "Kilo Code-style autonomous coding agent (Code / Architect / Ask / Debug / Orchestrator / Review modes, multi-model action routing, tools, diffs, checkpoints, auto-approve) powered by your Perplexity Pro/Max subscription and its latest models.",
-  "version": "4.5.0",
+  "version": "4.5.1",
   "publisher": "MRX7999",
   "engines": {
     "vscode": "^1.85.0"
@@ -614,9 +614,30 @@
         },
         "perplexicodeKilo.agent.maxPromptChars": {
           "type": "number",
-          "default": 60000,
+          "default": 38500,
           "minimum": 8000,
-          "description": "Upper bound for the prompt size; older turns are condensed beyond it."
+          "description": "Upper bound for the prompt size; older turns are condensed beyond it. Since 4.5.1 it is capped by messageCharLimit minus 1500, because one Perplexity message cannot carry more."
+        },
+        "perplexicodeKilo.agent.messageCharLimit": {
+          "type": "number",
+          "default": 40000,
+          "minimum": 8000,
+          "maximum": 400000,
+          "description": "Hard limit of one Perplexity chat message in characters (observed: 40 000; longer messages are cut by the platform). Every outgoing message, including thread follow-ups, is kept below it."
+        },
+        "perplexicodeKilo.agent.toolResultMaxChars": {
+          "type": "number",
+          "default": 8000,
+          "minimum": 2000,
+          "maximum": 100000,
+          "description": "Size of one tool result and one read_file page (capped at 20% of the prompt). Larger outputs are saved to .perplexicode/context/ and the agent reads them page by page."
+        },
+        "perplexicodeKilo.agent.rulesInlineMaxChars": {
+          "type": "number",
+          "default": 6000,
+          "minimum": 1000,
+          "maximum": 60000,
+          "description": "Inline budget for AGENTS.md, CLAUDE.md, .kilocode/rules and custom instructions (capped at 15% of the prompt). Longer rules are sent as their beginning plus an outline with line numbers; the agent reads the rest with read_file."
         },
         "perplexicodeKilo.agent.language": {
           "type": "string",
@@ -919,7 +940,8 @@
     "test:webview": "node ./test/webview-render.mjs",
     "vscode:prepublish": "node scripts/build-bridge.mjs && node esbuild.js",
     "build:bridge": "node scripts/build-bridge.mjs",
-    "test:core": "node ./test/run-tests.mjs core"
+    "test:core": "node ./test/run-tests.mjs core",
+    "bench:budget": "node scripts/bench-message-budget.mjs"
   },
   "devDependencies": {
     "@types/node": "^20.11.0",

@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900" fill="none" role="img" aria-labelledby="cd-title cd-desc">
+  <title id="cd-title">Talking through documents</title>
+  <desc id="cd-desc">Large content no longer goes into the Perplexity message. AGENTS.md and other rules longer than the inline budget, tool outputs larger than one page and long pasted messages are kept as files: the original rule file inside the workspace, or a git-ignored copy in .perplexicode/context. The message carries the beginning, an outline with line numbers and the exact read_file call to continue. The agent then reads page by page; each page is at most 7 700 characters and names the next start_line. Before 4.5.1 such content was cut in the middle and the part between head and tail was lost without notice.</desc>
+  <defs>
+    <pattern id="cd-grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M40 0H0V40" stroke="#26344d" stroke-opacity=".26"/>
+    </pattern>
+    <pattern id="cd-hatch" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <path d="M0 0V10" stroke="#ff7a7a" stroke-opacity=".55" stroke-width="3"/>
+    </pattern>
+    <marker id="cd-arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
+      <path d="m1 1 5 3-5 3" stroke="#5de2e7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="cd-arrow2" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
+      <path d="m1 1 5 3-5 3" stroke="#f5b971" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; }
+      .overline { font-size:24px; font-weight:600; letter-spacing:3px; fill:#9baac0; }
+      .title { font-size:44px; font-weight:650; letter-spacing:-1px; fill:#f3f7fc; }
+      .heading { font-size:28px; font-weight:600; fill:#f3f7fc; }
+      .sub { font-size:24px; font-weight:600; fill:#f3f7fc; }
+      .body { font-size:24px; fill:#9baac0; }
+      .small { font-size:21px; fill:#9baac0; }
+      .tiny { font-size:18px; fill:#9baac0; }
+      .mono { font-family: "SFMono-Regular", Menlo, Consolas, "DejaVu Sans Mono", monospace; font-size:20px; fill:#5de2e7; }
+      .monos { font-family: "SFMono-Regular", Menlo, Consolas, "DejaVu Sans Mono", monospace; font-size:18px; fill:#d5deea; }
+      .val { font-size:19px; font-weight:650; }
+      .pill { font-size:20px; font-weight:650; letter-spacing:1px; }
+    </style>
+  </defs>
+  <rect width="1600" height="900" rx="24" fill="#0b1020"/>
+  <rect x="1" y="1" width="1598" height="898" rx="23" stroke="#27344a"/>
+  <rect x="1" y="1" width="1598" height="898" rx="23" fill="url(#cd-grid)"/>
+  <text x="56" y="62" class="overline">CONTEXT / TALKING THROUGH DOCUMENTS · 4.5.1</text>
+  <text x="56" y="120" class="title">Big content stays on disk. The message carries a map.</text>
+  <path d="M56 152h1488" stroke="#27344a"/>
+  <rect x="56" y="196" width="360" height="112" rx="14" fill="#0e172b" stroke="#f5b971" stroke-opacity=".6" stroke-width="1.5"/>
+  <path d="M74 196h324" stroke="#f5b971" stroke-width="3"/>
+  <text x="82" y="244" class="heading" style="fill:#f5b971">AGENTS.md</text>
+  <text x="82" y="282" class="small">16 768 chars · rules</text>
+  <path d="M416 252C470 252 470 336 520 336" stroke="#f5b971" stroke-opacity=".8" stroke-width="2" marker-end="url(#cd-arrow)"/>
+  <rect x="56" y="332" width="360" height="112" rx="14" fill="#0e172b" stroke="#5de2e7" stroke-opacity=".6" stroke-width="1.5"/>
+  <path d="M74 332h324" stroke="#5de2e7" stroke-width="3"/>
+  <text x="82" y="380" class="heading" style="fill:#5de2e7">execute_command</text>
+  <text x="82" y="418" class="small">150 000 chars · log</text>
+  <path d="M416 388C470 388 470 336 520 336" stroke="#5de2e7" stroke-opacity=".8" stroke-width="2" marker-end="url(#cd-arrow)"/>
+  <rect x="56" y="468" width="360" height="112" rx="14" fill="#0e172b" stroke="#a4a6ff" stroke-opacity=".6" stroke-width="1.5"/>
+  <path d="M74 468h324" stroke="#a4a6ff" stroke-width="3"/>
+  <text x="82" y="516" class="heading" style="fill:#a4a6ff">Pasted message</text>
+  <text x="82" y="554" class="small">45 000 chars · spec</text>
+  <path d="M416 524C470 524 470 336 520 336" stroke="#a4a6ff" stroke-opacity=".8" stroke-width="2" marker-end="url(#cd-arrow)"/>
+  <rect x="524" y="252" width="300" height="168" rx="14" fill="#16243a" stroke="#5de2e7" stroke-opacity=".7" stroke-width="1.5"/>
+  <text x="674" y="300" text-anchor="middle" class="heading">Budget gate</text>
+  <text x="674" y="342" text-anchor="middle" class="small">fits the inline budget?</text>
+  <text x="674" y="380" text-anchor="middle" class="small" style="fill:#d5deea">rules 5 775 · page 7 700</text>
+  <path d="M674 252V214H1158" stroke="#6b7a92" stroke-width="2" stroke-dasharray="6 6" marker-end="url(#cd-arrow)"/>
+  <text x="700" y="204" class="tiny">yes → sent as is</text>
+  <path d="M824 336H876" stroke="#5de2e7" stroke-width="2" marker-end="url(#cd-arrow)"/>
+  <text x="832" y="324" class="tiny" style="fill:#5de2e7">no</text>
+  <rect x="880" y="252" width="230" height="168" rx="14" fill="#0e172b" stroke="#34465d"/>
+  <text x="904" y="296" class="sub">On disk</text>
+  <text x="904" y="328" class="monos">AGENTS.md</text>
+  <text x="904" y="354" class="monos">.perplexicode/</text>
+  <text x="904" y="378" class="monos">  context/*.txt</text>
+  <text x="904" y="404" class="tiny">git-ignored · last 60</text>
+  <path d="M1110 336H1160" stroke="#5de2e7" stroke-width="2" marker-end="url(#cd-arrow)"/>
+  <rect x="1164" y="196" width="380" height="390" rx="14" fill="#103a40" stroke="#5de2e7" stroke-opacity=".7" stroke-width="1.5"/>
+  <path d="M1182 196h344" stroke="#5de2e7" stroke-width="3"/>
+  <text x="1190" y="244" class="heading" style="fill:#5de2e7">In the message</text>
+  <text x="1190" y="288" class="sub">1 · Beginning</text>
+  <text x="1190" y="320" class="monos">RULE-HEAD: run npm test…</text>
+  <text x="1190" y="368" class="sub">2 · Outline</text>
+  <text x="1190" y="400" class="monos">L5   ## Section 1</text>
+  <text x="1190" y="426" class="monos">L19  ## Section 2  …</text>
+  <text x="1190" y="474" class="sub">3 · Where to continue</text>
+  <text x="1190" y="506" class="monos">read_file path="AGENTS.md"</text>
+  <text x="1190" y="532" class="monos">  start_line=45</text>
+  <text x="1190" y="566" class="tiny">≈ 6–8k chars instead of 17–150k</text>
+  <path d="M1354 586V640H1080" stroke="#f5b971" stroke-width="2" marker-end="url(#cd-arrow2)"/>
+  <rect x="560" y="606" width="516" height="84" rx="14" fill="#2a1d14" stroke="#f5b971" stroke-opacity=".6"/>
+  <text x="586" y="642" class="sub" style="fill:#f5b971">Agent reads page by page</text>
+  <text x="586" y="672" class="small">read_file → ≤ 7 700 chars → next start_line</text>
+  <path d="M995 606V426" stroke="#f5b971" stroke-width="2" stroke-dasharray="6 6" marker-end="url(#cd-arrow2)"/>
+  <text x="1010" y="520" class="tiny" style="fill:#f5b971">next page</text>
+  <text x="1010" y="544" class="tiny" style="fill:#f5b971">from disk</text>
+  <text x="586" y="712" class="tiny">repeats until the agent has what it needs</text>
+  <path d="M56 724h1488" stroke="#27344a"/>
+  <rect x="56" y="748" width="730" height="118" rx="14" fill="#2a1418" stroke="#ff7a7a" stroke-opacity=".55"/>
+  <text x="84" y="790" class="sub" style="fill:#ff7a7a">4.5.0 · middle cut</text>
+  <text x="84" y="828" class="monos">head … [... 12 840 characters truncated ...] … tail</text>
+  <text x="84" y="854" class="tiny">sections between head and tail disappear without a trace</text>
+  <rect x="814" y="748" width="730" height="118" rx="14" fill="#103a40" stroke="#5de2e7" stroke-opacity=".55"/>
+  <text x="842" y="790" class="sub" style="fill:#5de2e7">4.5.1 · head + outline + pointer</text>
+  <text x="842" y="828" class="monos">beginning · L-numbered outline · read_file call</text>
+  <text x="842" y="854" class="tiny">nothing is lost: everything not shown has an address</text>
+</svg>

@@ -17,6 +17,7 @@
     "release-4.5-files.test.ts",
     "release-4.5-core.test.ts",
     "release-4.5-mcp.test.ts",
-    "release-4.5-ide.test.ts"
+    "release-4.5-ide.test.ts",
+    "release-4.5.1.test.ts"
   ]
 }

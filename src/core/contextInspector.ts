@@ -1,4 +1,5 @@
 import { truncateMiddle } from '../agent/prompts';
+import { HeadCut, truncateHead } from './messageBudget';
 import { ApiMessage } from '../agent/types';
 import { scrubSecretsFromText } from './diagnostics';
 
@@ -281,7 +282,12 @@ export function assembleAndInspectPrompt(inputs: PromptAssemblyInputs): {
           ? inputs.rulesBlock
           : (effectiveRepoMap ? `<repo_map>\n${effectiveRepoMap}\n</repo_map>` : undefined);
       if (rawBlock && systemPrompt.includes(rawBlock)) {
-        const compacted = truncateMiddle(rawBlock, targetLen);
+        // 4.5.1: keep the head and say where the rest is; a middle cut silently lost whole rule sections.
+        const compacted = truncateHead(rawBlock, targetLen, (cut) => itemId === 'mcp'
+          ? `[... MCP list cut at line ${cut.lastLine} of ${cut.totalLines} to fit one Perplexity message; use list_mcp_resources or ask for a specific server's tools ...]`
+          : itemId === 'rules'
+            ? `[... rules cut at line ${cut.lastLine} of ${cut.totalLines} to fit one Perplexity message; read the files named above with read_file for the rest ...]`
+            : `[... repository map cut at line ${cut.lastLine} of ${cut.totalLines}; use list_code_definition_names or search_files for more ...]`);
         systemPrompt = systemPrompt.replace(rawBlock, () => compacted);
         const saved = Math.max(0, rawBlock.length - compacted.length);
         compactedCharsSaved += saved;
@@ -329,7 +335,7 @@ export function assembleAndInspectPrompt(inputs: PromptAssemblyInputs): {
 
   const budget = Math.max(8_000, maxPromptChars - systemPrompt.length - 400);
   const firstMsg = msgs[0];
-  const firstFormatted = formatTurn('USER (TASK)', truncateMiddle(firstMsg.content, Math.floor(budget * 0.35)));
+  const firstFormatted = formatTurn('USER (TASK)', truncateHead(firstMsg.content, Math.floor(budget * 0.45), messageCutNote));
   const firstTruncated = firstFormatted.length < formatTurn('USER (TASK)', firstMsg.content).length;
 
   const selectedTailIndices = new Set<number>();
@@ -347,7 +353,7 @@ export function assembleAndInspectPrompt(inputs: PromptAssemblyInputs): {
     const rawTurn = formatTurn(msgs[i].role === 'assistant' ? 'ASSISTANT' : 'USER', msgs[i].content);
     const entry = formatTurn(
       msgs[i].role === 'assistant' ? 'ASSISTANT' : 'USER',
-      truncateMiddle(msgs[i].content, Math.floor(budget * 0.45))
+      truncateHead(msgs[i].content, Math.floor(budget * 0.5), messageCutNote)
     );
     const wasMiddleTruncated = entry.length < rawTurn.length;
     if (used + entry.length > budget && selectedTailIndices.size >= 2) {
@@ -474,6 +480,10 @@ export function assembleAndInspectPrompt(inputs: PromptAssemblyInputs): {
       items,
     },
   };
+}
+
+function messageCutNote(cut: HeadCut): string {
+  return `[... message cut at line ${cut.lastLine} of ${cut.totalLines} to fit one Perplexity message; re-run the tool with a narrower range (read_file start_line/end_line) for the rest ...]`;
 }
 
 function formatTurn(speaker: string, content: string): string {

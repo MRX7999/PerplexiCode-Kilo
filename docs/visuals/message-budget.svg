@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="800" viewBox="0 0 1600 800" fill="none" role="img" aria-labelledby="mb-title mb-desc">
+  <title id="mb-title">PerplexiCode Kilo 4.5.1 message budget</title>
+  <desc id="mb-desc">One Perplexity chat message carries about 40 000 characters. PerplexiCode Kilo 4.5.1 plans every request inside it: system prompt at most 55 percent (base prompt and tool docs, project rules at most 15 percent, repository map at most 12 percent, MCP list), conversation at least 45 percent with one tool result or read_file page at most 20 percent, and 1 500 characters of reserve. A final guard trims before sending so Perplexity never cuts the end of the message.</desc>
+  <defs>
+    <pattern id="mb-grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M40 0H0V40" stroke="#26344d" stroke-opacity=".26"/>
+    </pattern>
+    <pattern id="mb-hatch" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <path d="M0 0V10" stroke="#ff7a7a" stroke-opacity=".55" stroke-width="3"/>
+    </pattern>
+    <marker id="mb-arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
+      <path d="m1 1 5 3-5 3" stroke="#5de2e7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="mb-arrow2" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
+      <path d="m1 1 5 3-5 3" stroke="#f5b971" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; }
+      .overline { font-size:24px; font-weight:600; letter-spacing:3px; fill:#9baac0; }
+      .title { font-size:44px; font-weight:650; letter-spacing:-1px; fill:#f3f7fc; }
+      .heading { font-size:28px; font-weight:600; fill:#f3f7fc; }
+      .sub { font-size:24px; font-weight:600; fill:#f3f7fc; }
+      .body { font-size:24px; fill:#9baac0; }
+      .small { font-size:21px; fill:#9baac0; }
+      .tiny { font-size:18px; fill:#9baac0; }
+      .mono { font-family: "SFMono-Regular", Menlo, Consolas, "DejaVu Sans Mono", monospace; font-size:20px; fill:#5de2e7; }
+      .monos { font-family: "SFMono-Regular", Menlo, Consolas, "DejaVu Sans Mono", monospace; font-size:18px; fill:#d5deea; }
+      .val { font-size:19px; font-weight:650; }
+      .pill { font-size:20px; font-weight:650; letter-spacing:1px; }
+    </style>
+  </defs>
+  <rect width="1600" height="800" rx="24" fill="#0b1020"/>
+  <rect x="1" y="1" width="1598" height="798" rx="23" stroke="#27344a"/>
+  <rect x="1" y="1" width="1598" height="798" rx="23" fill="url(#mb-grid)"/>
+  <text x="56" y="62" class="overline">CONTEXT / MESSAGE BUDGET · 4.5.1</text>
+  <text x="56" y="120" class="title">One Perplexity message = 40 000 characters. Plan inside it.</text>
+  <path d="M56 152h1488" stroke="#27344a"/>
+  <rect x="56.0" y="230" width="495.5" height="96" rx="10" fill="#1c2240" stroke="#a4a6ff" stroke-opacity=".7" stroke-width="1.5"/>
+  <text x="303.7" y="286.0" text-anchor="middle" class="small" style="fill:#a4a6ff">base prompt · tools</text>
+  <rect x="554.5" y="230" width="164.4" height="96" rx="10" fill="#2a1d14" stroke="#f5b971" stroke-opacity=".7" stroke-width="1.5"/>
+  <text x="636.7" y="286.0" text-anchor="middle" class="small" style="fill:#f5b971">rules ≤15%</text>
+  <rect x="721.9" y="230" width="118.8" height="96" rx="10" fill="#12301f" stroke="#7ee0a6" stroke-opacity=".7" stroke-width="1.5"/>
+  <text x="781.3" y="286.0" text-anchor="middle" class="small" style="fill:#7ee0a6">@repo</text>
+  <rect x="843.7" y="230" width="195.1" height="96" rx="10" fill="#103a40" stroke="#5de2e7" stroke-opacity=".7" stroke-width="1.5"/>
+  <text x="941.3" y="286.0" text-anchor="middle" class="small" style="fill:#5de2e7">task</text>
+  <rect x="1041.8" y="230" width="157.0" height="96" rx="10" fill="#0e2a33" stroke="#5de2e7" stroke-opacity=".7" stroke-width="1.5"/>
+  <text x="1120.3" y="286.0" text-anchor="middle" class="small" style="fill:#5de2e7">earlier steps</text>
+  <rect x="1201.8" y="230" width="283.4" height="96" rx="10" fill="#103a40" stroke="#5de2e7" stroke-opacity=".7" stroke-width="1.5"/>
+  <text x="1343.5" y="286.0" text-anchor="middle" class="small" style="fill:#5de2e7">tool page ≤20%</text>
+  <rect x="1488.2" y="230" width="55.8" height="96" rx="6" fill="url(#mb-hatch)" stroke="#ff7a7a" stroke-opacity=".7"/>
+  <path d="M56.0 222v-14h784.7v14" stroke="#a4a6ff" stroke-width="2"/>
+  <text x="448.4" y="196" text-anchor="middle" class="sub" style="fill:#a4a6ff">System prompt ≤ 55% · 21 175</text>
+  <path d="M843.7 222v-14h641.5v14" stroke="#5de2e7" stroke-width="2"/>
+  <text x="1164.5" y="196" text-anchor="middle" class="sub" style="fill:#5de2e7">Conversation ≥ 45% · 17 325</text>
+  <path d="M56.0 336v10" stroke="#34465d"/>
+  <text x="56.0" y="370" text-anchor="middle" class="tiny">0k</text>
+  <path d="M428.0 336v10" stroke="#34465d"/>
+  <text x="428.0" y="370" text-anchor="middle" class="tiny">10k</text>
+  <path d="M800.0 336v10" stroke="#34465d"/>
+  <text x="800.0" y="370" text-anchor="middle" class="tiny">20k</text>
+  <path d="M1172.0 336v10" stroke="#34465d"/>
+  <text x="1172.0" y="370" text-anchor="middle" class="tiny">30k</text>
+  <path d="M1544.0 336v10" stroke="#34465d"/>
+  <text x="1544.0" y="370" text-anchor="middle" class="tiny">40k</text>
+  <path d="M1543.0 170V346" stroke="#ff7a7a" stroke-width="3" stroke-dasharray="8 6"/>
+  <text x="1530.0" y="402" text-anchor="end" class="small" style="fill:#ff7a7a">reserve 1 500 · Perplexity cuts past 40 000 →</text>
+  <path d="M56 446h1488" stroke="#27344a"/>
+  <rect x="56.0" y="486" width="351.0" height="262" rx="14" fill="#1c2240" stroke="#a4a6ff" stroke-opacity=".55"/>
+  <circle cx="98.0" cy="534" r="18" fill="#16243a" stroke="#a4a6ff" stroke-opacity=".8"/>
+  <text x="98.0" y="542" text-anchor="middle" class="pill" fill="#a4a6ff">1</text>
+  <text x="132.0" y="544" class="heading" style="fill:#a4a6ff">System ≤ 55%</text>
+  <text x="84.0" y="596" class="small" style="fill:#d5deea">Over budget, the end of a block is</text>
+  <text x="84.0" y="632" class="small" style="fill:#9baac0">cut in this order: MCP → @repo</text>
+  <text x="84.0" y="668" class="small" style="fill:#9baac0">→ rules, each with a pointer.</text>
+  <text x="84.0" y="704" class="small" style="fill:#9baac0">Never the middle.</text>
+  <rect x="435.0" y="486" width="351.0" height="262" rx="14" fill="#2a1d14" stroke="#f5b971" stroke-opacity=".55"/>
+  <circle cx="477.0" cy="534" r="18" fill="#16243a" stroke="#f5b971" stroke-opacity=".8"/>
+  <text x="477.0" y="542" text-anchor="middle" class="pill" fill="#f5b971">2</text>
+  <text x="511.0" y="544" class="heading" style="fill:#f5b971">Rules ≤ 15%</text>
+  <text x="463.0" y="596" class="small" style="fill:#d5deea">AGENTS.md, CLAUDE.md and others.</text>
+  <text x="463.0" y="632" class="small" style="fill:#9baac0">Too long → beginning + outline</text>
+  <text x="463.0" y="668" class="small" style="fill:#9baac0">with line numbers + file path;</text>
+  <text x="463.0" y="704" class="small" style="fill:#9baac0">the agent reads the rest.</text>
+  <rect x="814.0" y="486" width="351.0" height="262" rx="14" fill="#103a40" stroke="#5de2e7" stroke-opacity=".55"/>
+  <circle cx="856.0" cy="534" r="18" fill="#16243a" stroke="#5de2e7" stroke-opacity=".8"/>
+  <text x="856.0" y="542" text-anchor="middle" class="pill" fill="#5de2e7">3</text>
+  <text x="890.0" y="544" class="heading" style="fill:#5de2e7">Tool page ≤ 20%</text>
+  <text x="842.0" y="596" class="small" style="fill:#d5deea">read_file pages by characters</text>
+  <text x="842.0" y="632" class="small" style="fill:#9baac0">and names the next start_line.</text>
+  <text x="842.0" y="668" class="small" style="fill:#9baac0">Bigger outputs are saved to</text>
+  <text x="842.0" y="704" class="monos" style="fill:#9baac0">.perplexicode/context/.</text>
+  <rect x="1193.0" y="486" width="351.0" height="262" rx="14" fill="#2a1418" stroke="#ff7a7a" stroke-opacity=".55"/>
+  <circle cx="1235.0" cy="534" r="18" fill="#16243a" stroke="#ff7a7a" stroke-opacity=".8"/>
+  <text x="1235.0" y="542" text-anchor="middle" class="pill" fill="#ff7a7a">4</text>
+  <text x="1269.0" y="544" class="heading" style="fill:#ff7a7a">Final guard</text>
+  <text x="1221.0" y="596" class="small" style="fill:#d5deea">Every send is checked:</text>
+  <text x="1221.0" y="632" class="small" style="fill:#9baac0">first message, resend after a</text>
+  <text x="1221.0" y="668" class="small" style="fill:#9baac0">broken thread, follow-up.</text>
+  <text x="1221.0" y="704" class="small" style="fill:#9baac0">Over 40 000 → trimmed, logged.</text>
+</svg>
