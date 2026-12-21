@@ -5,7 +5,7 @@
 <img src="docs/visuals/hero.png" alt="PerplexiCode Kilo: one agent core for the IDE and pcode CLI, with MCP integrations and configurable approvals" width="100%" />
 
 [![Release](https://img.shields.io/github/v/release/MRX7999/PerplexiCode-Kilo?label=release&color=20b8cd)](https://github.com/MRX7999/PerplexiCode-Kilo/releases/latest)
-[![VS Code Marketplace](https://img.shields.io/badge/VS%20Code%20Marketplace-4.5.1-007acc)](https://marketplace.visualstudio.com/items?itemName=MRX7999.perplexicode-kilo)
+[![VS Code Marketplace](https://img.shields.io/badge/VS%20Code%20Marketplace-4.5.2-007acc)](https://marketplace.visualstudio.com/items?itemName=MRX7999.perplexicode-kilo)
 [![Open VSX](https://img.shields.io/open-vsx/v/MRX7999/perplexicode-kilo?label=Open%20VSX&color=a60ee5)](https://open-vsx.org/extension/MRX7999/perplexicode-kilo)
 [![Open VSX downloads](https://img.shields.io/open-vsx/dt/MRX7999/perplexicode-kilo?label=installs&color=5eead4)](https://open-vsx.org/extension/MRX7999/perplexicode-kilo)
 [![CI](https://img.shields.io/github/actions/workflow/status/MRX7999/PerplexiCode-Kilo/ci.yml?branch=master&label=CI)](https://github.com/MRX7999/PerplexiCode-Kilo/actions/workflows/ci.yml)
@@ -14,7 +14,7 @@
 [![Antigravity IDE](https://img.shields.io/badge/Antigravity%20IDE-supported-4285f4)](https://antigravity.google/download)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-[Overview](#features) · [Install](#install) · [Message limit · 4.5.1](#451-message-limit) · [Windows parity · 4.5](#45-windows-parity) · [Multi-Model Routing · 4.4](#44-multi-model-routing) · [Full Auto · 4.2](#42-full-auto) · [Auto Skill · 4.1](#41-auto-skill) · [What's new in 4.0](#40-remote-core-lsp-repl--quick-edit) · [3.5–3.8](#38-mcp-oauth-slash-prompts--cross-model-review) · [Interface & agents](#31-agents-skills--presets) · [MCP catalog](#34-mcp-catalog-security-and-parrot-os) · [MCP & compute](#33-mcp-servers-and-compute-modes) · [CLI](#30-headless-core--pcode-cli) · [Models](#models) · [Commands](#commands-and-shortcuts) · [Settings](#settings) · [Migrating to 4.0](#migrating-to-40) · [Build](#build-from-source) · [Help](#troubleshooting)
+[Overview](#features) · [Install](#install) · [One thread · 4.5.2](#452-one-thread) · [Message limit · 4.5.1](#451-message-limit) · [Windows parity · 4.5](#45-windows-parity) · [Multi-Model Routing · 4.4](#44-multi-model-routing) · [Full Auto · 4.2](#42-full-auto) · [Auto Skill · 4.1](#41-auto-skill) · [What's new in 4.0](#40-remote-core-lsp-repl--quick-edit) · [3.5–3.8](#38-mcp-oauth-slash-prompts--cross-model-review) · [Interface & agents](#31-agents-skills--presets) · [MCP catalog](#34-mcp-catalog-security-and-parrot-os) · [MCP & compute](#33-mcp-servers-and-compute-modes) · [CLI](#30-headless-core--pcode-cli) · [Models](#models) · [Commands](#commands-and-shortcuts) · [Settings](#settings) · [Migrating to 4.0](#migrating-to-40) · [Build](#build-from-source) · [Help](#troubleshooting)
 
 [Core reference](docs/CORE-3.0.md) · [Security policy & threat model](SECURITY.md) · [Security & Parrot OS guide](docs/MCP-SECURITY-PARROT.md)
 
@@ -188,8 +188,50 @@ Sessions are kept in the editor's [SecretStorage](https://code.visualstudio.com/
 
 </details>
 
-<a id="451-message-limit"></a>
+<a id="452-one-thread"></a>
 <details open>
+<summary><strong>What's new · 4.5.2</strong> · One Perplexity thread per task: up to 100 messages or 200 000 characters (hotfix)</summary>
+
+4.5.1 kept every message under 40 000 characters, but a task still opened a new Perplexity thread almost on every step: auto-compaction fired at ~31k and dropped the thread, a switch between routed models or modes did the same. Each new thread repeated the system prompt and the summary. 4.5.2 keeps one thread for the whole task and opens the next one only at whichever comes first: **100 messages** (`threadMaxMessages`) or **200 000 characters** sent and received (`threadContextChars`).
+
+<img src="docs/visuals/thread-reuse.png" alt="Timeline of 21 requests: in 4.5.1 18 of them opened a new Perplexity thread, in 4.5.2 only the first one did. Three causes: auto-compaction at 80 percent of maxPromptChars, model routing, mode switch. Characters sent for the task dropped from 659k to 183k. At 100 messages or 200 000 characters, whichever comes first, the transcript becomes a structured summary and thread 2 continues." width="100%" />
+
+| | 4.5.1 | 4.5.2 |
+| --- | --- | --- |
+| New Perplexity threads, 21 requests | 18 | 1 |
+| Characters sent for the task | 659 357 | 182 650 |
+| Largest message | 38 193 | 15 051 |
+| Architect → Code → Debug on different models | new thread on every switch | same thread |
+
+<sub>Scripted task, no network: real transport, 18 `read_file` calls of ~6k chars, routing architect / code / debug on different models. Reproduce with `npm run bench:threads`.</sub>
+
+<details>
+<summary><strong>What changed</strong> · three thread resets removed, one rotation rule added</summary>
+
+- **Auto-compaction** now runs only for self-contained prompts (no live thread, `contextStrategy: full`, context exclusions). In a live thread the follow-up already carries only the new step, so there is nothing to compact.
+- **Model routing.** A follow-up may go to another model of the same thread; the account and the search mode must still match. If Perplexity rejects the follow-up, the agent falls back to a full resend as before.
+- **Mode switch** keeps the thread. The next follow-up starts with `[Mode switched to …]` and the new mode instructions, which replace the earlier ones.
+- **Rotation.** The agent counts the messages and the characters of the thread (sent + received). When the thread has `threadMaxMessages` messages or the next message would cross `threadContextChars`, older turns become a structured summary and the task continues in a new thread; the chat shows a notice.
+- Still start a new thread: manual `/compact`, checkpoint restore, excluded context, account failover, a broken thread.
+
+</details>
+
+<details>
+<summary><strong>Settings</strong></summary>
+
+| Setting | Default | CLI environment |
+| --- | --- | --- |
+| `perplexicodeKilo.agent.threadMaxMessages` | `100` (2 – 1 000) | `PCODE_THREAD_MAX_MESSAGES` |
+| `perplexicodeKilo.agent.threadContextChars` | `200000` (40 000 – 2 000 000) | `PCODE_THREAD_CONTEXT_CHARS` |
+
+One message still stays under `messageCharLimit`; `threadMaxMessages` and `threadContextChars` limit the whole thread, the first one reached starts a new thread. Lower them if long threads start to lose early context, raise them for long tasks.
+
+</details>
+
+</details>
+
+<a id="451-message-limit"></a>
+<details>
 <summary><strong>What's new · 4.5.1</strong> · Every request fits one Perplexity message (hotfix)</summary>
 
 One Perplexity chat message carries about **40 000 characters**; the rest is cut from the end by the platform. 4.5.0 planned against `maxPromptChars` = 60 000 and cut big blocks in the middle, so a long `AGENTS.md` lost its middle sections and the end of the task never reached the model. 4.5.1 plans every request inside one message and sends large content as documents the agent reads page by page.
@@ -559,7 +601,7 @@ OAuth was tested against a local OAuth / PKCE test server, not against a specifi
 | **`@repo`** | A structural map of the project — symbols and signatures (TypeScript, JavaScript, Python, Go, Rust), imports, who imports a file and its tests — with the active file and the current git diff first, inside a hard budget (`repoMapMaxChars`, default `6000`). No vector database. On the 24-task benchmark in `src/core/repoMapBench.ts` it cut `read_file` calls before the first edit from 4.29 to 1.00 and prompt size by 63% with the same `verify` pass rate. |
 | **Diagnostics after edits** | After `apply_diff`, `write_to_file`, `search_and_replace` and `insert_content` the tool result lists only the errors and warnings the edit introduced. |
 | **Context Inspector** | Eye button in the task header, `/context`, or **PerplexiCode: Inspect Task Context…** (REPL `/context [exclude\|include <id>]`): what is in the prompt, why, how many characters, what was compacted — and exclude any item from the next requests. |
-| **Auto-compaction** | At `autoCompactThreshold` × `maxPromptChars` (default 80%) older turns become a structured summary — changed files, checked hypotheses, constraints, todo status — while the system prompt and the last `autoCompactKeepSteps` steps stay verbatim. |
+| **Auto-compaction** | For self-contained prompts (no live Perplexity thread) at `autoCompactThreshold` × `maxPromptChars` (default 80%), and when a thread reaches `threadMaxMessages` or `threadContextChars`, older turns become a structured summary — changed files, checked hypotheses, constraints, todo status — while the system prompt and the last `autoCompactKeepSteps` steps stay verbatim. |
 | **Rate limits** | Jittered exponential backoff and a per-account cap of `12` requests per minute (`perplexicodeKilo.rotation.maxRequestsPerMinute`, CLI `--max-rpm`). |
 
 <img src="docs/visuals/repo-map-benchmark.png" alt="@repo benchmark on 24 tasks: read_file calls before the first edit 4.29 to 1.00, prompt characters 150,858 to 55,347, verify pass rate 100% to 100%" width="100%" />
@@ -919,7 +961,9 @@ Max models unlock automatically for Max accounts. If a Max model is picked on a 
 | `perplexicodeKilo.agent.maxParallelSubtasks` | `3` | Maximum concurrent subagents in Orchestrator mode (readers in main tree, writers in isolated worktrees). |
 | `perplexicodeKilo.agent.repoMapEnabled` | `true` | Include the structural `@repo` map (symbols, signatures, imports, related tests) within budget. |
 | `perplexicodeKilo.agent.repoMapMaxChars` | `6000` | Hard character ceiling for `@repo`. |
-| `perplexicodeKilo.agent.autoCompactThreshold` | `0.8` | Fraction of `maxPromptChars` triggering structured auto-compaction (`0` disables). |
+| `perplexicodeKilo.agent.autoCompactThreshold` | `0.8` | Fraction of `maxPromptChars` triggering structured auto-compaction (`0` disables). Applies to self-contained prompts; a live thread is compacted only at `threadContextChars`. |
+| `perplexicodeKilo.agent.threadMaxMessages` | `100` | Messages one Perplexity thread takes for a task; then the task continues in a new thread from a summary. |
+| `perplexicodeKilo.agent.threadContextChars` | `200000` | Characters (sent + received) one Perplexity thread carries for a task; whichever of the two limits comes first starts a new thread. |
 | `perplexicodeKilo.agent.autoCompactKeepSteps` | `4` | Latest dialogue steps kept untouched during auto-compaction. |
 | `perplexicodeKilo.agent.stopOnFallback` | `false` | Stop the task instead of falling back to another compute mode, model or account. |
 | `perplexicodeKilo.agent.crossModelReview` | `false` | Run an independent review of the git diff and `verify` status using a model from a different family before `attempt_completion`. |

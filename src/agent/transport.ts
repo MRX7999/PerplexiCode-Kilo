@@ -31,6 +31,10 @@ export interface ThreadState extends FollowUpThread {
   modelId: string;
   searchMode?: PerplexitySearchMode;
   collectionUuid?: string;
+  /** 4.5.2: characters sent into and received from this thread so far. */
+  contextChars?: number;
+  /** 4.5.2: requests sent into this thread so far. */
+  messages?: number;
 }
 
 export interface RouteSummary {
@@ -315,11 +319,14 @@ export class PerplexityTransport {
       );
     }
 
+    // 4.5.2: a Perplexity thread lets every follow-up pick its own model (as the model picker in the
+    // web UI does), so multi-model routing no longer opens a new thread on each role switch. The
+    // thread still belongs to one account and one compute mode. A broken follow-up falls back to the
+    // full prompt below.
     const canFollowUp = Boolean(
       request.followUpPrompt
       && request.thread
       && request.thread.accountId === account.id
-      && request.thread.modelId === route.modelId
       && (request.thread.searchMode || 'search') === route.searchMode
     );
 

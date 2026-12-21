@@ -659,6 +659,8 @@ function agentSettings(options: CliOptions): AgentSettings {
     messageCharLimit: Number(process.env.PCODE_MESSAGE_CHAR_LIMIT || 40000),
     toolResultMaxChars: Number(process.env.PCODE_TOOL_RESULT_MAX_CHARS || 8000),
     rulesInlineMaxChars: Number(process.env.PCODE_RULES_INLINE_MAX_CHARS || 6000),
+    threadContextChars: Number(process.env.PCODE_THREAD_CONTEXT_CHARS || 200000),
+    threadMaxMessages: Number(process.env.PCODE_THREAD_MAX_MESSAGES || 100),
     language: process.env.PCODE_LANGUAGE || 'auto',
     customInstructions: '',
     modeInstructions: {},

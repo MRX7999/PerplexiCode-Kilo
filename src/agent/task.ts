@@ -274,6 +274,8 @@ export class AgentTask {
   /** Avoids repeating the same Project Mode info/skip notice on every single turn. */
   private lastProjectNotice = '';
   private lastRulesDigestNotice = '';
+  /** 4.5.2: the mode changed inside a live thread; the next follow-up carries the new instructions. */
+  private pendingModeBrief = false;
 
   constructor(private readonly options: TaskOptions) {
     const restore = options.restore;
@@ -697,7 +699,11 @@ export class AgentTask {
       return;
     }
     this.mode = mode;
-    this.thread = undefined;
+    // 4.5.2: keep the Perplexity thread; the next follow-up carries the new mode's instructions
+    // instead of opening a new thread on every Architect → Code → Debug switch.
+    if (this.thread) {
+      this.pendingModeBrief = true;
+    }
     this.rulesCache = undefined;
     this.emitEvent({ type: 'mode', mode });
     this.options.callbacks.onModeChanged?.(this, mode);
@@ -938,7 +944,7 @@ export class AgentTask {
     };
   }
 
-  private maybeAutoCompact(systemChars: number, settings: AgentSettings): boolean {
+  private maybeAutoCompact(systemChars: number, settings: AgentSettings, force = false): boolean {
     const thresholdRatio = settings.autoCompactThreshold ?? 0.8;
     const keepSteps = settings.autoCompactKeepSteps ?? 4;
     const check = checkAutoCompactThreshold({
@@ -947,7 +953,9 @@ export class AgentTask {
       maxPromptChars: settings.maxPromptChars,
       thresholdRatio,
     });
-    if (!check.shouldCompact) {
+    // `force`: the thread hit threadContextChars; the new thread starts from a summary (unless
+    // auto-compaction is switched off with autoCompactThreshold = 0).
+    if (!(check.shouldCompact || (force && thresholdRatio > 0))) {
       return false;
     }
     const compacted = structuredAutoCompact({
@@ -1006,8 +1014,42 @@ export class AgentTask {
       const webSearch = selection.webSearch !== undefined
         ? selection.webSearch
         : settings.webSearch === 'always' ? true : settings.webSearch === 'never' ? false : mode.webSearchDefault;
+      // 4.5.2: one Perplexity thread is used until it carries threadContextChars (200 000 by
+      // default). Before, auto-compaction at 80 % of maxPromptChars (~31k since 4.5.1) dropped the
+      // thread every few steps, so almost every task opened several new Perplexity threads.
+      const threadReusable = settings.contextStrategy !== 'full' && this.excludedContextIds.size === 0;
+      let threadRotated = false;
+      if (this.thread && threadReusable) {
+        const used = this.thread.contextChars || 0;
+        const sent = this.thread.messages || 0;
+        const latestForEstimate = this.apiMessages[this.apiMessages.length - 1];
+        const nextChars = Math.min(messageBudget.messageLimit, (latestForEstimate?.content.length || 0) + 600);
+        const charsFull = used + nextChars > messageBudget.threadContextChars;
+        const messagesFull = sent >= messageBudget.threadMaxMessages;
+        if (charsFull || messagesFull) {
+          this.thread = undefined;
+          this.pendingModeBrief = false;
+          threadRotated = true;
+          this.say({
+            type: 'info',
+            text: messagesFull
+              ? `Perplexity thread has ${sent} of ${messageBudget.threadMaxMessages} messages. Continuing in a new thread with a summary of the work so far.`
+              : `Perplexity thread holds ${used} of ${messageBudget.threadContextChars} chars. Continuing in a new thread with a summary of the work so far.`,
+          });
+          this.emitEvent({
+            type: 'thread_rotated',
+            chars: used,
+            limit: messageBudget.threadContextChars,
+            messages: sent,
+            maxMessages: messageBudget.threadMaxMessages,
+          });
+        }
+      }
       let built = await this.assemblePromptForTurn(settings);
-      if (this.maybeAutoCompact(built.systemPrompt.length, settings)) {
+      const threadLive = Boolean(this.thread) && threadReusable;
+      // Inside a live thread Perplexity already holds the history: compaction would only throw the
+      // thread away. It runs for self-contained prompts and when a full thread is rotated.
+      if (!threadLive && this.maybeAutoCompact(built.systemPrompt.length, settings, threadRotated)) {
         built = await this.assemblePromptForTurn(settings);
       }
       // The assembler keeps a few minimums (system prompt floor, last two steps); when they add up
@@ -1072,8 +1114,11 @@ export class AgentTask {
 
       const latest = this.apiMessages[this.apiMessages.length - 1];
       const allowThread = this.excludedContextIds.size === 0 && settings.contextStrategy !== 'full';
+      const modeBrief = this.pendingModeBrief && allowThread && this.thread
+        ? `[Mode switched to ${mode.name} (${mode.slug}). The instructions below replace the earlier system instructions of this thread; follow them from now on.]\n\n${built.systemPrompt}\n\n[End of the updated instructions. Latest message:]\n\n`
+        : '';
       const followUpBase = allowThread && this.thread && latest?.role === 'user'
-        ? buildFollowUpPrompt(latest, `Current mode: ${mode.slug}.`, messageBudget.messageLimit - MESSAGE_LIMIT_RESERVE - projectNote.length)
+        ? modeBrief + buildFollowUpPrompt(latest, `Current mode: ${mode.slug}.`, messageBudget.messageLimit - MESSAGE_LIMIT_RESERVE - projectNote.length - modeBrief.length)
         : undefined;
       // Last line of defence: never hand Perplexity a message it will cut at the end.
       const fullGuard = enforceMessageLimit(projectNote ? `${full.prompt}\n\n${projectNote}` : full.prompt, messageBudget.messageLimit);
@@ -1171,7 +1216,18 @@ export class AgentTask {
         this.apiRetries = 0;
         this.requestsSinceLimitPrompt += 1;
         this.lastModelId = selection.baseModelId;
-        this.thread = result.thread || this.thread;
+        // 4.5.2: count what the thread carries (sent + received) to know when to start a new one.
+        const carried = result.usedFollowUp ? (this.thread?.contextChars || 0) : 0;
+        const carriedMessages = result.usedFollowUp ? (this.thread?.messages || 0) : 0;
+        const nextThread = result.thread || this.thread;
+        this.thread = nextThread
+          ? {
+              ...nextThread,
+              contextChars: carried + (result.promptChars || 0) + (result.text?.length || 0),
+              messages: carriedMessages + 1,
+            }
+          : undefined;
+        this.pendingModeBrief = false;
         reqMessage.partial = false;
         reqMessage.meta = {
           ...reqMessage.meta,

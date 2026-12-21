@@ -263,7 +263,7 @@ test('4.5.1: a real task with a 17k AGENTS.md and maxPromptChars 60000 never sen
 
 test('4.5.1: settings, version and docs are aligned', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '4.5.1');
+  assert.match(pkg.version, /^4\.(5\.([1-9]|\d{2,})|([6-9]|\d{2,})\.\d+)$/);
   const props = pkg.contributes.configuration.properties;
   assert.equal(props['perplexicodeKilo.agent.maxPromptChars'].default, 38_500);
   assert.equal(props['perplexicodeKilo.agent.messageCharLimit'].default, 40_000);

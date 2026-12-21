@@ -90,6 +90,7 @@ export type CoreEvent =
   | { type: 'rewind'; checkpoint: number; restoredFiles: number; apiMessagesAfter: number }
   | { type: 'mode'; mode: string }
   | { type: 'compacted'; before: number; after: number }
+  | { type: 'thread_rotated'; chars: number; limit: number; messages: number; maxMessages: number }
   | { type: 'completion'; result: string }
   | { type: 'verification'; status: VerificationStatus; detail: string }
   | { type: 'state'; state: string };

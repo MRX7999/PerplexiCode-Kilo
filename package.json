@@ -2,7 +2,7 @@
   "name": "perplexicode-kilo",
   "displayName": "PerplexiCode Kilo",
   "description": "Kilo Code-style autonomous coding agent (Code / Architect / Ask / Debug / Orchestrator / Review modes, multi-model action routing, tools, diffs, checkpoints, auto-approve) powered by your Perplexity Pro/Max subscription and its latest models.",
-  "version": "4.5.1",
+  "version": "4.5.2",
   "publisher": "MRX7999",
   "engines": {
     "vscode": "^1.85.0"
@@ -632,6 +632,20 @@
           "maximum": 100000,
           "description": "Size of one tool result and one read_file page (capped at 20% of the prompt). Larger outputs are saved to .perplexicode/context/ and the agent reads them page by page."
         },
+        "perplexicodeKilo.agent.threadContextChars": {
+          "type": "number",
+          "default": 200000,
+          "minimum": 40000,
+          "maximum": 2000000,
+          "description": "How much content one Perplexity thread carries (sent + received) before the task continues in a new thread from a summary. Below it every step is a follow-up in the same thread: no auto-compaction, no new thread on model routing or mode switches."
+        },
+        "perplexicodeKilo.agent.threadMaxMessages": {
+          "type": "number",
+          "default": 100,
+          "minimum": 2,
+          "maximum": 1000,
+          "description": "How many requests one Perplexity thread takes before the task continues in a new thread from a summary. A new thread starts at whichever comes first: threadMaxMessages or threadContextChars."
+        },
         "perplexicodeKilo.agent.rulesInlineMaxChars": {
           "type": "number",
           "default": 6000,
@@ -734,7 +748,7 @@
           "default": 0.8,
           "minimum": 0,
           "maximum": 0.98,
-          "description": "Fraction of maxPromptChars (0.3..0.98) that triggers structured auto-compaction (edited files, verified hypotheses, constraints, todo status), preserving the system prompt and last N steps. Set 0 to disable."
+          "description": "Fraction of maxPromptChars (0.3..0.98) that triggers structured auto-compaction (edited files, verified hypotheses, constraints, todo status), preserving the system prompt and last N steps. Since 4.5.2 it applies to self-contained prompts only: inside a live Perplexity thread the history stays in the thread until threadContextChars. Set 0 to disable."
         },
         "perplexicodeKilo.agent.autoCompactKeepSteps": {
           "type": "number",
@@ -819,7 +833,17 @@
                   },
                   "computeMode": {
                     "type": "string",
-                    "enum": ["search", "light", "standard", "high", "ultra", "computer", "research", "agentic_research", "labs"],
+                    "enum": [
+                      "search",
+                      "light",
+                      "standard",
+                      "high",
+                      "ultra",
+                      "computer",
+                      "research",
+                      "agentic_research",
+                      "labs"
+                    ],
                     "description": "Optional Perplexity compute mode override for this action role."
                   }
                 }
@@ -838,9 +862,15 @@
           "type": "array",
           "items": {
             "type": "string",
-            "enum": ["clawhub", "skills-sh"]
+            "enum": [
+              "clawhub",
+              "skills-sh"
+            ]
           },
-          "default": ["clawhub", "skills-sh"],
+          "default": [
+            "clawhub",
+            "skills-sh"
+          ],
           "description": "Registries searched by find_skill and the Library skill search: ClawHub (clawhub.ai) and skills.sh."
         },
         "perplexicodeKilo.rotation.maxRequestsPerMinute": {
@@ -941,7 +971,8 @@
     "vscode:prepublish": "node scripts/build-bridge.mjs && node esbuild.js",
     "build:bridge": "node scripts/build-bridge.mjs",
     "test:core": "node ./test/run-tests.mjs core",
-    "bench:budget": "node scripts/bench-message-budget.mjs"
+    "bench:budget": "node scripts/bench-message-budget.mjs",
+    "bench:threads": "node scripts/bench-thread-reuse.mjs"
   },
   "devDependencies": {
     "@types/node": "^20.11.0",

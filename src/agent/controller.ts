@@ -857,6 +857,8 @@ export class AgentController implements vscode.Disposable {
       messageCharLimit: clamp(config.get<number>('messageCharLimit', 40000), 8000, 400000),
       toolResultMaxChars: clamp(config.get<number>('toolResultMaxChars', 8000), 2000, 100000),
       rulesInlineMaxChars: clamp(config.get<number>('rulesInlineMaxChars', 6000), 1000, 60000),
+      threadContextChars: clamp(config.get<number>('threadContextChars', 200000), 40000, 2000000),
+      threadMaxMessages: clamp(config.get<number>('threadMaxMessages', 100), 2, 1000),
       language: config.get<string>('language', 'auto'),
       customInstructions: config.get<string>('customInstructions', ''),
       modeInstructions: config.get<Record<string, string>>('modeInstructions', {}),
