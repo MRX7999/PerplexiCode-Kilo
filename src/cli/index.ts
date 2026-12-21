@@ -654,7 +654,11 @@ function agentSettings(options: CliOptions): AgentSettings {
     terminalOutputLines: 300,
     webSearch: 'auto',
     contextStrategy: 'auto',
-    maxPromptChars: Number(process.env.PCODE_MAX_PROMPT_CHARS || 60000),
+    maxPromptChars: Number(process.env.PCODE_MAX_PROMPT_CHARS || 38500),
+    // 4.5.1: one Perplexity message holds ~40 000 chars; see src/core/messageBudget.ts.
+    messageCharLimit: Number(process.env.PCODE_MESSAGE_CHAR_LIMIT || 40000),
+    toolResultMaxChars: Number(process.env.PCODE_TOOL_RESULT_MAX_CHARS || 8000),
+    rulesInlineMaxChars: Number(process.env.PCODE_RULES_INLINE_MAX_CHARS || 6000),
     language: process.env.PCODE_LANGUAGE || 'auto',
     customInstructions: '',
     modeInstructions: {},

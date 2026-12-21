@@ -2,6 +2,39 @@
 
 All notable changes to PerplexiCode Kilo. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [4.5.1] - 2026-12-21
+
+Hotfix: every request now fits into one Perplexity chat message.
+
+### Fixed
+- **Messages longer than the Perplexity limit were cut by the platform.** One chat message carries about 40 000 characters; anything past it is dropped from the end, so the closing instructions and the end of the task never reached the model. 4.5.0 planned against `maxPromptChars` (default 60 000) and sent first messages of 41–55k characters. Every outgoing message — first message, full resend after a broken thread, thread follow-up — is now planned inside `messageCharLimit` (default 40 000) minus a 1 500-character reserve, and a final guard trims and logs before sending.
+- **AGENTS.md and other rules lost their middle.** The system prompt was cut with a middle truncation (60 % head, 40 % tail), so sections between them disappeared without notice. Rules longer than the inline budget are now sent as their beginning, an outline of headings with line numbers and the exact `read_file` call to continue; the agent reads the rest from the original file.
+- **Thread follow-ups were unbounded.** The latest tool result was sent as is (30 000 characters for one `read_file` of a big file). Follow-ups are now bounded by the same budget.
+- **Middle cuts of tool results, MCP output and pasted text.** Content between head and tail was lost silently. Large outputs are now saved as context documents and the message carries the beginning plus a pointer.
+- **System prompt trimming.** When the system part is over its 55 % share, blocks are cut from the end in this order: MCP list → `@repo` map → rules, each with a note where to continue; the conversation keeps at least 45 %.
+
+### Added
+- **Context documents.** Tool results larger than one page, long pasted messages and `@` mentions are written to `.perplexicode/context/*.txt` (a `.gitignore` with `*` is created there; the latest 60 files are kept). The message shows the beginning, an outline with line numbers and `<read_file><path>…</path><start_line>N</start_line></read_file>`. Glob search skips this folder.
+- **`read_file` pages by characters.** One page is at most `toolResultMaxChars` (default 8 000, never more than 20 % of the prompt), also for explicit `start_line` / `end_line` ranges; the result ends with the `start_line` to continue from. A single line longer than a page is cut with a note.
+- **Settings.** `perplexicodeKilo.agent.messageCharLimit` (40 000), `perplexicodeKilo.agent.toolResultMaxChars` (8 000), `perplexicodeKilo.agent.rulesInlineMaxChars` (6 000); in the CLI `PCODE_MESSAGE_CHAR_LIMIT`, `PCODE_TOOL_RESULT_MAX_CHARS`, `PCODE_RULES_INLINE_MAX_CHARS`. The IDE settings page shows them next to **Max prompt size**.
+- **Info notices.** The chat shows when rules were sent as a digest or when a message had to be trimmed by the final guard.
+- **`npm run bench:budget`.** Measures message sizes on a scripted task without network access.
+
+### Changed
+- **`maxPromptChars` default 60 000 → 38 500** in the IDE, `pcode` and the remote core. Larger values are capped at `messageCharLimit − 1 500`.
+
+### Measured
+One scripted task: 16 768-character AGENTS.md, 45 000-character pasted log, `read_file` of a 5 000-line and a 900-line file, one shell command, `maxPromptChars` 60 000.
+
+| | 4.5.0 | 4.5.1 |
+| --- | --- | --- |
+| Full context, turns 1–4 | 40 971 · 54 374 · 54 506 · 54 688 | 20 501 · 28 176 · 35 818 · 36 000 |
+| Thread follow-up, turns 2–4 | 30 157 · 30 155 · 249 | 7 759 · 7 728 · 249 |
+| Middle cut marker in the prompt | every turn | none |
+
+### Security
+- Context documents may contain command output. They stay inside the workspace, are git-ignored, are not found by glob search and are pruned to the latest 60 files.
+
 ## [4.5.0] - 2026-12-19
 
 ### Added

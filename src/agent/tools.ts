@@ -152,7 +152,7 @@ export interface ReadFileResult {
 export async function readFileTool(
   host: AgentHost,
   relPath: string,
-  options: { startLine?: number; endLine?: number; maxLines: number }
+  options: { startLine?: number; endLine?: number; maxLines: number; maxChars?: number }
 ): Promise<ReadFileResult> {
   const absPath = resolveWorkspacePath(host.cwd, relPath);
   const stat = await fs.promises.stat(absPath).catch(() => undefined);
@@ -181,12 +181,40 @@ export async function readFileTool(
   if (start > end) {
     start = end;
   }
-  const slice = lines.slice(start - 1, end).join('\n');
-  let text = addLineNumbers(slice, start);
-  if (truncated) {
-    text += `\n\n[Showing lines 1-${end} of ${totalLines}. Use start_line/end_line to read more, or search_files to find specific code.]`;
+  // 4.5.1: page by characters as well as by lines, also when a range was requested. One Perplexity
+  // message holds ~40 000 chars; a 500-line page of a wide file used to push the prompt over it.
+  // Room for the continuation note is reserved so the page plus note stays within maxChars.
+  const maxChars = options.maxChars && options.maxChars > 0 ? Math.max(500, options.maxChars - 240) : Number.POSITIVE_INFINITY;
+  const width = String(end).length;
+  let used = 0;
+  let pageEnd = start - 1;
+  let longLineCut = false;
+  const pageLines: string[] = [];
+  for (let n = start; n <= end; n += 1) {
+    let line = lines[n - 1];
+    const cost = line.length + width + 4;
+    if (used + cost > maxChars) {
+      if (pageLines.length === 0) {
+        // A single line wider than the page (minified code, JSON): show its beginning.
+        line = `${line.slice(0, Math.max(200, maxChars - width - 120))} … [line ${n} is ${lines[n - 1].length} chars; cut]`;
+        pageLines.push(line);
+        pageEnd = n;
+        longLineCut = true;
+      }
+      break;
+    }
+    pageLines.push(line);
+    used += cost;
+    pageEnd = n;
   }
-  return { text, totalLines, truncated };
+  const pagedByChars = pageEnd < end || longLineCut;
+  let text = addLineNumbers(pageLines.join('\n'), start);
+  if (pagedByChars && pageEnd < totalLines) {
+    text += `\n\n[Showing lines ${start}-${pageEnd} of ${totalLines} (page limit ${options.maxChars} chars). Continue with start_line=${pageEnd + 1}${options.endLine ? ` end_line=${options.endLine}` : ''}, or use search_files to jump to specific code.]`;
+  } else if (truncated) {
+    text += `\n\n[Showing lines ${start}-${pageEnd} of ${totalLines}. Continue with start_line=${pageEnd + 1}, or use search_files to find specific code.]`;
+  }
+  return { text, totalLines, truncated: truncated || pagedByChars };
 }
 
 export async function listFilesTool(host: AgentHost, relPath: string, recursive: boolean, limit = 400): Promise<string> {
@@ -1264,6 +1292,8 @@ export async function globFilesTool(
       if (entry.name === '.DS_Store') continue;
       const abs = path.join(dir, entry.name);
       if (entry.isDirectory()) {
+        // Context documents (saved tool outputs) are read through the pointer, not found by glob.
+        if (entry.name === 'context' && path.basename(dir) === '.perplexicode') continue;
         if (!IGNORED_DIRS.has(entry.name) && !(entry.name.startsWith('.') && entry.name !== '.github' && entry.name !== '.vscode' && entry.name !== '.claude' && entry.name !== '.perplexicode')) {
           queue.push(abs);
         }

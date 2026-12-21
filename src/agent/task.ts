@@ -55,6 +55,8 @@ import { getComputeModeOption } from '../api/modelCatalog';
 import { computeBackoffWithJitterMs } from '../api/rotationEngine';
 import { checkAutoCompactThreshold, structuredAutoCompact } from '../core/compaction';
 import { assembleAndInspectPrompt, ContextInspectionReport } from '../core/contextInspector';
+import { enforceMessageLimit, MESSAGE_LIMIT_RESERVE, resolveMessageBudget, withMessageBudget } from '../core/messageBudget';
+import { digestRules, documentizeToolResult, documentizeUserText } from '../core/contextDocuments';
 import { collectWorkspaceReviewDiff, runCrossModelReview } from '../core/crossReview';
 import { scrubSecretsFromText } from '../core/diagnostics';
 import { evaluatePermission } from '../core/permissions';
@@ -271,6 +273,7 @@ export class AgentTask {
   private announcedProjectFiles = new Set<string>();
   /** Avoids repeating the same Project Mode info/skip notice on every single turn. */
   private lastProjectNotice = '';
+  private lastRulesDigestNotice = '';
 
   constructor(private readonly options: TaskOptions) {
     const restore = options.restore;
@@ -378,7 +381,7 @@ export class AgentTask {
       return;
     }
     const repoExtra = await this.maybeExpandInlineRepoMention(text);
-    const content = await this.withEnvironment(`<task>\n${text}\n</task>${repoExtra}${extra}`, true);
+    const content = await this.withEnvironment(`<task>\n${this.fitUserText(text)}\n</task>${this.fitToolOutput('mentions', repoExtra + extra)}`, true);
     this.apiMessages.push({ role: 'user', content, ts: Date.now() });
     await this.loop();
   }
@@ -413,7 +416,7 @@ export class AgentTask {
       return;
     }
     const repoExtra = await this.maybeExpandInlineRepoMention(text);
-    const content = await this.withEnvironment(`<user_message>\n${text}\n</user_message>${repoExtra}${extra}`, false);
+    const content = await this.withEnvironment(`<user_message>\n${this.fitUserText(text)}\n</user_message>${this.fitToolOutput('mentions', repoExtra + extra)}`, false);
     this.apiMessages.push({ role: 'user', content, ts: Date.now() });
     await this.loop();
   }
@@ -790,7 +793,7 @@ export class AgentTask {
             const extra = await this.checkPrompt(mergedText);
             if (extra !== null) {
               const repoExtra = await this.maybeExpandInlineRepoMention(mergedText);
-              const content = await this.withEnvironment(`<user_message>\n${mergedText}\n</user_message>${repoExtra}${extra}`, false);
+              const content = await this.withEnvironment(`<user_message>\n${this.fitUserText(mergedText)}\n</user_message>${this.fitToolOutput('mentions', repoExtra + extra)}`, false);
               this.apiMessages.push({ role: 'user', content, ts: Date.now() });
               continue;
             }
@@ -846,7 +849,22 @@ export class AgentTask {
     const webSearch = selection.webSearch !== undefined
       ? selection.webSearch
       : settings.webSearch === 'always' ? true : settings.webSearch === 'never' ? false : mode.webSearchDefault;
-    const rawRules = await this.getRules();
+    const budget = resolveMessageBudget(settings);
+    const customLen = (mode.customInstructions || '').length + (settings.modeInstructions[mode.slug] || '').length + (settings.customInstructions || '').length;
+    // 4.5.1: AGENTS.md / CLAUDE.md / rules beyond the inline budget become outline + head + path.
+    const rulesDigest = digestRules({
+      rules: await this.getRules(),
+      cwd: this.options.host.cwd,
+      maxChars: Math.max(1_000, budget.rulesInlineMax - customLen),
+    });
+    const rawRules = rulesDigest.text;
+    if (rulesDigest.digested.length > 0 && this.lastRulesDigestNotice !== rulesDigest.digested.join('|')) {
+      this.lastRulesDigestNotice = rulesDigest.digested.join('|');
+      this.say({
+        type: 'info',
+        text: `Project rules exceed the inline budget (${budget.rulesInlineMax} chars): ${rulesDigest.digested.join(', ')} sent as outline + beginning; the agent reads the rest with read_file.`,
+      });
+    }
     const rawMcp = await this.mcpSection();
     const rulesAndInstructions = [
       mode.customInstructions,
@@ -883,7 +901,7 @@ export class AgentTask {
       const latestQuery = this.apiMessages[0]?.content || this.title;
       const mapResult = await buildRepoMap({
         cwd: host.cwd,
-        maxChars: settings.repoMapMaxChars ?? 6000,
+        maxChars: budget.repoMapMax,
         activeFile: host.activeFile?.(),
         openFiles: host.openTabs?.() || host.visibleFiles?.(),
         changedFiles: editedInTask.length > 0 ? editedInTask : undefined,
@@ -966,7 +984,10 @@ export class AgentTask {
     });
   }
 
-  private async request(settings: AgentSettings): Promise<CompletionResult | undefined> {
+  private async request(rawSettings: AgentSettings): Promise<CompletionResult | undefined> {
+    // 4.5.1: one Perplexity message holds ~40 000 chars; maxPromptChars above that was never honoured.
+    const settings = withMessageBudget(rawSettings);
+    const messageBudget = resolveMessageBudget(rawSettings);
     while (!this.abortController.signal.aborted) {
       const resolvedModel = this.resolveTurnModel(settings);
       const selection = resolvedModel.selection;
@@ -988,6 +1009,12 @@ export class AgentTask {
       let built = await this.assemblePromptForTurn(settings);
       if (this.maybeAutoCompact(built.systemPrompt.length, settings)) {
         built = await this.assemblePromptForTurn(settings);
+      }
+      // The assembler keeps a few minimums (system prompt floor, last two steps); when they add up
+      // to more than one message, rebuild with a tighter budget instead of letting Perplexity cut it.
+      for (let shrink = 0; shrink < 3 && built.fullPrompt.length > messageBudget.promptBudget; shrink += 1) {
+        const overflow = built.fullPrompt.length - messageBudget.promptBudget;
+        built = await this.assemblePromptForTurn({ ...settings, maxPromptChars: Math.max(6_000, settings.maxPromptChars - overflow - 1_000) });
       }
       const full = { prompt: built.fullPrompt, droppedMessages: built.droppedMessages };
       let projectCollectionUuid: string | undefined;
@@ -1043,13 +1070,24 @@ export class AgentTask {
         }
       }
 
-      const fullPromptText = projectNote ? `${full.prompt}\n\n${projectNote}` : full.prompt;
       const latest = this.apiMessages[this.apiMessages.length - 1];
       const allowThread = this.excludedContextIds.size === 0 && settings.contextStrategy !== 'full';
       const followUpBase = allowThread && this.thread && latest?.role === 'user'
-        ? buildFollowUpPrompt(latest, `Current mode: ${mode.slug}.`)
+        ? buildFollowUpPrompt(latest, `Current mode: ${mode.slug}.`, messageBudget.messageLimit - MESSAGE_LIMIT_RESERVE - projectNote.length)
         : undefined;
-      const followUpPrompt = followUpBase && projectNote ? `${followUpBase}\n\n${projectNote}` : followUpBase;
+      // Last line of defence: never hand Perplexity a message it will cut at the end.
+      const fullGuard = enforceMessageLimit(projectNote ? `${full.prompt}\n\n${projectNote}` : full.prompt, messageBudget.messageLimit);
+      const fullPromptText = fullGuard.prompt;
+      const followGuard = followUpBase !== undefined
+        ? enforceMessageLimit(projectNote ? `${followUpBase}\n\n${projectNote}` : followUpBase, messageBudget.messageLimit)
+        : undefined;
+      const followUpPrompt = followGuard?.prompt;
+      if (fullGuard.cut > 0 || (followGuard && followGuard.cut > 0)) {
+        this.say({
+          type: 'info',
+          text: `Message trimmed by ${Math.max(fullGuard.cut, followGuard?.cut || 0)} chars to stay under the ${messageBudget.messageLimit}-character Perplexity limit.`,
+        });
+      }
 
       const startedAt = Date.now();
       this.stepBoundaryApiLen = this.apiMessages.length;
@@ -1360,10 +1398,36 @@ export class AgentTask {
     return 'continue';
   }
 
+  /**
+   * 4.5.1: keeps one tool result inside the Perplexity message budget. Over the limit, the full
+   * output is saved to .perplexicode/context/ and the conversation keeps its head plus a pointer
+   * (read_file path + start_line), instead of losing the middle.
+   */
+  private fitToolOutput(toolName: string, output: string, settings?: AgentSettings): string {
+    const budget = resolveMessageBudget(settings || this.options.getSettings());
+    if (output.length <= budget.toolResultMax) {
+      return output;
+    }
+    if (toolName === 'read_file') {
+      // readFileTool already pages by characters; this only guards very wide numbered lines.
+      return documentizeToolResult({ cwd: '', toolName, result: output, maxChars: budget.toolResultMax }).text;
+    }
+    return documentizeToolResult({ cwd: this.options.host.cwd, toolName, result: output, maxChars: budget.toolResultMax }).text;
+  }
+
   private pushToolResult(toolName: string, detail: string | undefined, result: string, extra?: { images?: string[] }): void {
-    const content = formatToolResult(toolName, detail, result);
+    const budget = resolveMessageBudget(this.options.getSettings());
+    // Safety net for the ~40 other call sites: nothing larger than one page enters the transcript.
+    const bounded = result.length > budget.toolResultMax + 2_000 ? this.fitToolOutput(toolName, result) : result;
+    const content = formatToolResult(toolName, detail, bounded);
     void extra;
     this.apiMessages.push({ role: 'user', content, ts: Date.now() });
+  }
+
+  /** 4.5.1: a pasted log or spec larger than one page becomes a context document plus its beginning. */
+  private fitUserText(text: string): string {
+    const budget = resolveMessageBudget(this.options.getSettings());
+    return documentizeUserText(this.options.host.cwd, text, budget.toolResultMax);
   }
 
   private appendToLastUser(text: string): void {
@@ -1883,7 +1947,7 @@ export class AgentTask {
     try {
       let output: string;
       if (tool.name === 'read_file') {
-        output = (await readFileTool(host, absPath, { startLine, endLine, maxLines: settings.maxReadLines })).text;
+        output = (await readFileTool(host, absPath, { startLine, endLine, maxLines: settings.maxReadLines, maxChars: resolveMessageBudget(settings).toolResultMax })).text;
       } else if (tool.name === 'list_files') {
         output = await listFilesTool(host, absPath, params.recursive === 'true');
       } else if (tool.name === 'search_files') {
@@ -1903,7 +1967,7 @@ export class AgentTask {
       message.status = 'done';
       message.tool = { ...message.tool!, content: truncateMiddle(output, 4000) };
       this.emit(message);
-      this.pushToolResult(tool.name, displayPath, `${truncateMiddle(output, Math.max(20_000, Math.floor(settings.maxPromptChars * 0.5)))}${approved.text ? `\n\n<feedback>\n${approved.text}\n</feedback>` : ''}`);
+      this.pushToolResult(tool.name, displayPath, `${this.fitToolOutput(tool.name, output, settings)}${approved.text ? `\n\n<feedback>\n${approved.text}\n</feedback>` : ''}`);
     } catch (error) {
       this.consecutiveMistakes += 1;
       message.status = 'error';
@@ -1989,7 +2053,7 @@ export class AgentTask {
       this.pushToolResult(
         tool.name,
         displayPath,
-        `${truncateMiddle(output, Math.max(20_000, Math.floor(settings.maxPromptChars * 0.5)))}${approved.text ? `\n\n<feedback>\n${approved.text}\n</feedback>` : ''}`
+        `${this.fitToolOutput(tool.name, output, settings)}${approved.text ? `\n\n<feedback>\n${approved.text}\n</feedback>` : ''}`
       );
     } catch (error) {
       this.consecutiveMistakes += 1;
@@ -2625,7 +2689,7 @@ export class AgentTask {
         message.status = 'done';
         message.tool = { ...message.tool!, content: truncateMiddle(text, 3000) };
         this.emit(message);
-        this.pushToolResult(tool.name, server || undefined, truncateMiddle(text, 20_000));
+        this.pushToolResult(tool.name, server || undefined, this.fitToolOutput(tool.name, text, settings));
       } catch (error) {
         this.consecutiveMistakes += 1;
         message.status = 'error';
@@ -2658,7 +2722,7 @@ export class AgentTask {
         message.status = 'done';
         message.tool = { ...message.tool!, content: truncateMiddle(text, 3000) };
         this.emit(message);
-        this.pushToolResult(tool.name, `${server}:${uri}`, `${truncateMiddle(text, Math.max(20_000, Math.floor(settings.maxPromptChars * 0.4)))}${approved.text ? `\n\n<feedback>\n${approved.text}\n</feedback>` : ''}`);
+        this.pushToolResult(tool.name, `${server}:${uri}`, `${this.fitToolOutput(tool.name, text, settings)}${approved.text ? `\n\n<feedback>\n${approved.text}\n</feedback>` : ''}`);
       } catch (error) {
         if (this.abortController.signal.aborted) {
           return 'stop';
@@ -2710,7 +2774,7 @@ export class AgentTask {
         this.pushToolResult(tool.name, `${server}/${toolName}`, `[ERROR] The MCP tool reported an error:\n${truncateMiddle(body, 8000)}`);
       } else {
         this.consecutiveMistakes = 0;
-        this.pushToolResult(tool.name, `${server}/${toolName}`, `${truncateMiddle(body, Math.max(20_000, Math.floor(settings.maxPromptChars * 0.4)))}${approved.text ? `\n\n<feedback>\n${approved.text}\n</feedback>` : ''}`);
+        this.pushToolResult(tool.name, `${server}/${toolName}`, `${this.fitToolOutput(`${server}-${toolName}`, body, settings)}${approved.text ? `\n\n<feedback>\n${approved.text}\n</feedback>` : ''}`);
       }
     } catch (error) {
       if (this.abortController.signal.aborted) {

@@ -1528,7 +1528,10 @@ function renderSettings(): void {
             ${proj?.projectUuid ? `<button class="btn ghost small" data-action="resetProject">Reset link</button>` : ''}
           </div>
         </div>
-        ${field('maxPromptChars', 'Max prompt size (chars)', 'Older messages are dropped from the middle when the prompt is larger', number('maxPromptChars', s.maxPromptChars, 8000, 400000))}
+        ${field('maxPromptChars', 'Max prompt size (chars)', 'Older steps are dropped when the prompt is larger; capped at the message limit minus 1 500', number('maxPromptChars', s.maxPromptChars, 8000, 400000))}
+        ${field('messageCharLimit', 'Perplexity message limit (chars)', 'One chat message is cut by Perplexity above ~40 000 chars; every request, follow-ups included, stays below this', number('messageCharLimit', s.messageCharLimit ?? 40000, 8000, 400000))}
+        ${field('toolResultMaxChars', 'Tool result / read page (chars)', 'Larger outputs go to .perplexicode/context/ and are read page by page (max 20% of the prompt)', number('toolResultMaxChars', s.toolResultMaxChars ?? 8000, 2000, 100000))}
+        ${field('rulesInlineMaxChars', 'Inline rules budget (chars)', 'AGENTS.md / CLAUDE.md / rules beyond it are sent as beginning + outline with line numbers (max 15% of the prompt)', number('rulesInlineMaxChars', s.rulesInlineMaxChars ?? 6000, 1000, 60000))}
         ${field('repoMapEnabled', 'Repository map (@repo)', 'Symbols, signatures, imports and related tests, active file and current diff first', checkbox('repoMapEnabled', s.repoMapEnabled !== false))}
         ${field('repoMapMaxChars', 'Repository map budget (chars)', 'Hard character ceiling for the @repo block', number('repoMapMaxChars', s.repoMapMaxChars ?? 6000, 500, 60000))}
         ${field('autoCompactThreshold', 'Auto-compact threshold (0..0.98)', 'Share of maxPromptChars that triggers structured auto-compaction (0 turns it off)', number('autoCompactThreshold', s.autoCompactThreshold ?? 0.8, 0, 0.98))}

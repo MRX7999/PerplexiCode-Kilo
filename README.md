@@ -5,7 +5,7 @@
 <img src="docs/visuals/hero.png" alt="PerplexiCode Kilo: one agent core for the IDE and pcode CLI, with MCP integrations and configurable approvals" width="100%" />
 
 [![Release](https://img.shields.io/github/v/release/MRX7999/PerplexiCode-Kilo?label=release&color=20b8cd)](https://github.com/MRX7999/PerplexiCode-Kilo/releases/latest)
-[![VS Code Marketplace](https://img.shields.io/badge/VS%20Code%20Marketplace-4.5.0-007acc)](https://marketplace.visualstudio.com/items?itemName=MRX7999.perplexicode-kilo)
+[![VS Code Marketplace](https://img.shields.io/badge/VS%20Code%20Marketplace-4.5.1-007acc)](https://marketplace.visualstudio.com/items?itemName=MRX7999.perplexicode-kilo)
 [![Open VSX](https://img.shields.io/open-vsx/v/MRX7999/perplexicode-kilo?label=Open%20VSX&color=a60ee5)](https://open-vsx.org/extension/MRX7999/perplexicode-kilo)
 [![Open VSX downloads](https://img.shields.io/open-vsx/dt/MRX7999/perplexicode-kilo?label=installs&color=5eead4)](https://open-vsx.org/extension/MRX7999/perplexicode-kilo)
 [![CI](https://img.shields.io/github/actions/workflow/status/MRX7999/PerplexiCode-Kilo/ci.yml?branch=master&label=CI)](https://github.com/MRX7999/PerplexiCode-Kilo/actions/workflows/ci.yml)
@@ -14,7 +14,7 @@
 [![Antigravity IDE](https://img.shields.io/badge/Antigravity%20IDE-supported-4285f4)](https://antigravity.google/download)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-[Overview](#features) · [Install](#install) · [Windows parity · 4.5](#45-windows-parity) · [Multi-Model Routing · 4.4](#44-multi-model-routing) · [Full Auto · 4.2](#42-full-auto) · [Auto Skill · 4.1](#41-auto-skill) · [What's new in 4.0](#40-remote-core-lsp-repl--quick-edit) · [3.5–3.8](#38-mcp-oauth-slash-prompts--cross-model-review) · [Interface & agents](#31-agents-skills--presets) · [MCP catalog](#34-mcp-catalog-security-and-parrot-os) · [MCP & compute](#33-mcp-servers-and-compute-modes) · [CLI](#30-headless-core--pcode-cli) · [Models](#models) · [Commands](#commands-and-shortcuts) · [Settings](#settings) · [Migrating to 4.0](#migrating-to-40) · [Build](#build-from-source) · [Help](#troubleshooting)
+[Overview](#features) · [Install](#install) · [Message limit · 4.5.1](#451-message-limit) · [Windows parity · 4.5](#45-windows-parity) · [Multi-Model Routing · 4.4](#44-multi-model-routing) · [Full Auto · 4.2](#42-full-auto) · [Auto Skill · 4.1](#41-auto-skill) · [What's new in 4.0](#40-remote-core-lsp-repl--quick-edit) · [3.5–3.8](#38-mcp-oauth-slash-prompts--cross-model-review) · [Interface & agents](#31-agents-skills--presets) · [MCP catalog](#34-mcp-catalog-security-and-parrot-os) · [MCP & compute](#33-mcp-servers-and-compute-modes) · [CLI](#30-headless-core--pcode-cli) · [Models](#models) · [Commands](#commands-and-shortcuts) · [Settings](#settings) · [Migrating to 4.0](#migrating-to-40) · [Build](#build-from-source) · [Help](#troubleshooting)
 
 [Core reference](docs/CORE-3.0.md) · [Security policy & threat model](SECURITY.md) · [Security & Parrot OS guide](docs/MCP-SECURITY-PARROT.md)
 
@@ -188,8 +188,82 @@ Sessions are kept in the editor's [SecretStorage](https://code.visualstudio.com/
 
 </details>
 
-<a id="45-windows-parity"></a>
+<a id="451-message-limit"></a>
 <details open>
+<summary><strong>What's new · 4.5.1</strong> · Every request fits one Perplexity message (hotfix)</summary>
+
+One Perplexity chat message carries about **40 000 characters**; the rest is cut from the end by the platform. 4.5.0 planned against `maxPromptChars` = 60 000 and cut big blocks in the middle, so a long `AGENTS.md` lost its middle sections and the end of the task never reached the model. 4.5.1 plans every request inside one message and sends large content as documents the agent reads page by page.
+
+<img src="docs/visuals/message-size-before-after.png" alt="Bar chart: full-context messages in 4.5.0 were 41.0k, 54.4k, 54.5k and 54.7k characters, over the 40 000 limit; in 4.5.1 they are 20.5k, 28.2k, 35.8k and 36.0k. Thread follow-ups dropped from 30.2k to 7.8k." width="100%" />
+
+| | 4.5.0 | 4.5.1 |
+| --- | --- | --- |
+| Largest message | 54 688 chars, over the limit | 36 000 chars |
+| Thread follow-up after `read_file` | 30 157 chars | 7 759 chars |
+| Long `AGENTS.md` | middle cut, no notice | beginning + outline + path |
+| Big tool output | middle cut | saved to disk, read by pages |
+
+<sub>Scripted task, no network: 16 768-char AGENTS.md, 45 000-char pasted log, `read_file` of a 5 000-line file, `maxPromptChars` 60 000. Reproduce with `npm run bench:budget`.</sub>
+
+<details>
+<summary><strong>How one message is planned</strong> · system ≤ 55 %, conversation ≥ 45 %, reserve 1 500</summary>
+
+<img src="docs/visuals/message-budget.png" alt="One 40 000-character message: system prompt at most 55 percent with rules at most 15 percent and @repo at most 12 percent, conversation at least 45 percent with one tool page at most 20 percent, 1 500 characters of reserve before the limit" width="100%" />
+
+| Part | Share of the 38 500-char budget | When it is larger |
+| --- | --- | --- |
+| System prompt | ≤ 55 % · 21 175 | Cut from the end: MCP list → `@repo` → rules, each with a note where to continue |
+| Rules (`AGENTS.md`, `CLAUDE.md`, `.kilocode/rules`, custom instructions) | ≤ 15 % · 5 775 | Beginning + outline with line numbers + `read_file` call |
+| `@repo` map | ≤ 12 % · 4 620 | Shorter map |
+| One tool result / `read_file` page | ≤ 20 % · 7 700 | Saved to `.perplexicode/context/`, pointer in the message |
+| Conversation | ≥ 45 % | Older steps condensed, the first message capped at 45 % |
+| Final guard | `messageCharLimit` | Trimmed and shown as a notice in the chat |
+
+</details>
+
+<details>
+<summary><strong>Talking through documents</strong> · what the model sees instead of a 17k AGENTS.md</summary>
+
+<img src="docs/visuals/context-documents.png" alt="Large inputs go through a budget gate; oversized ones stay on disk as the original rule file or a git-ignored copy in .perplexicode/context, and the message carries the beginning, an outline with line numbers and a read_file call. The agent then reads page by page." width="100%" />
+
+```text
+# Rules from AGENTS.md (16768 chars, 173 lines — beginning and outline shown; full text: read_file path="AGENTS.md"):
+Outline:
+  L1 # Project rules
+  L5 ## Section 1
+  L19 ## Section 2
+  …
+  L159 ## Section 12
+# Project rules
+RULE-HEAD: always run `npm test` before attempt_completion.
+…
+[... continues at line 55 of 173 in AGENTS.md ...]
+```
+
+- Rule files inside the workspace are read from their original path; rules from outside (global instructions) are copied to `.perplexicode/context/`.
+- Saved outputs: `.perplexicode/context/*.txt`, a `.gitignore` with `*` is created there, the latest 60 files are kept, glob search skips the folder.
+- `read_file` pages by characters even for explicit `start_line` / `end_line` and always names the next `start_line`.
+
+</details>
+
+<details>
+<summary><strong>Settings</strong> · three new limits, new default for <code>maxPromptChars</code></summary>
+
+| Setting | Default | CLI environment |
+| --- | --- | --- |
+| `perplexicodeKilo.agent.messageCharLimit` | `40000` | `PCODE_MESSAGE_CHAR_LIMIT` |
+| `perplexicodeKilo.agent.toolResultMaxChars` | `8000` | `PCODE_TOOL_RESULT_MAX_CHARS` |
+| `perplexicodeKilo.agent.rulesInlineMaxChars` | `6000` | `PCODE_RULES_INLINE_MAX_CHARS` |
+| `perplexicodeKilo.agent.maxPromptChars` | `38500` (was `60000`) | `PCODE_MAX_PROMPT_CHARS` |
+
+`maxPromptChars` is capped at `messageCharLimit − 1500`, so an old `60000` in your settings no longer pushes messages over the limit. If Perplexity changes its limit, change `messageCharLimit` only.
+
+</details>
+
+</details>
+
+<a id="45-windows-parity"></a>
+<details>
 <summary><strong>What's new · 4.5</strong> · Windows parity (experimental, on by default)</summary>
 
 On Windows the agent used to send every command to `cmd.exe` while telling the model it was in another shell, so multi-line commands ran only their first line, non-English output came back garbled, hooks written for `sh` did not run, and `pcode serve --socket` could not start. 4.5 fixes the bugs and adds a compatibility layer that is switched on by default and has no effect on macOS and Linux.
@@ -215,7 +289,12 @@ On Windows the agent used to send every command to `cmd.exe` while telling the m
 
 The IDE setting and the CLI flag win over the environment variable, which wins over `settings.json`. `pcode doctor` prints the state, where it came from and the detected shell.
 
-Fixed regardless of the switch: deny / ask rules and worktree confinement that Windows spellings could get around (`GIT.EXE push`, `cmd /c`, `pwsh -Command`, `git -C C:\…`, `cd /d`, `Set-Location`), protected files reached through `.MCP.JSON.`, 8.3 short names or alternate data streams, byte order marks and CRLF in edited files and JSON stores, `.cmd` launchers of MCP servers and language servers, DPAPI token storage and browser cookie reading, the sign-in URL cut at the first `&`, and `install.ps1` on Windows PowerShell 5.1. The full list is in [CHANGELOG.md](CHANGELOG.md).
+<details>
+<summary><strong>Fixed regardless of the switch</strong> · security rules, protected files, BOM / CRLF, launchers, sign-in</summary>
+
+Deny / ask rules and worktree confinement that Windows spellings could get around (`GIT.EXE push`, `cmd /c`, `pwsh -Command`, `git -C C:\…`, `cd /d`, `Set-Location`), protected files reached through `.MCP.JSON.`, 8.3 short names or alternate data streams, byte order marks and CRLF in edited files and JSON stores, `.cmd` launchers of MCP servers and language servers, DPAPI token storage and browser cookie reading, the sign-in URL cut at the first `&`, and `install.ps1` on Windows PowerShell 5.1. The full list is in [CHANGELOG.md](CHANGELOG.md).
+
+</details>
 
 Tested on a GitHub Actions `windows-latest` runner (unit, agent, core and CLI suites plus tests that start the real shells). Not yet tested by us inside a desktop IDE on Windows — please [open an issue](https://github.com/MRX7999/PerplexiCode-Kilo/issues) with `pcode doctor` output if something still behaves differently from macOS or Linux.
 
@@ -350,7 +429,7 @@ GitHub allows 60 unauthenticated API requests per hour. Set `GITHUB_TOKEN` (or `
 
 <a id="40-remote-core-lsp-repl--quick-edit"></a>
 <a id="whats-new-in-40"></a>
-<details open>
+<details>
 <summary><strong>What's new · 4.0</strong> · Remote core, LSP tool, REPL rewind, verified model catalog and Quick Edit</summary>
 
 ### Remote core — `pcode serve`
@@ -823,12 +902,15 @@ Max models unlock automatically for Max accounts. If a Max model is picked on a 
 | `perplexicodeKilo.agent.allowedCommands` | `npm test`, `npm run`, `git status`, `git diff`, `git log`, `ls`, `cat`, `pwd` | Command prefixes that may run without approval (`*` = all). |
 | `perplexicodeKilo.agent.deniedCommands` | `rm -rf`, `sudo`, `git push --force` | Prefixes that always need approval. |
 | `perplexicodeKilo.agent.maxRequestsPerTask` | `40` | Ask before continuing after this many requests. |
-| `perplexicodeKilo.agent.maxReadFileLines` | `500` | Lines per `read_file` call. |
+| `perplexicodeKilo.agent.maxReadFileLines` | `500` | Lines per `read_file` call (a page also ends at `toolResultMaxChars`). |
 | `perplexicodeKilo.agent.commandTimeoutSeconds` | `120` | Command timeout, `0` = none. |
 | `perplexicodeKilo.agent.terminalOutputLineLimit` | `300` | Terminal lines sent to the model. |
 | `perplexicodeKilo.agent.webSearch` | `auto` | Whether Perplexity may search the web for agent requests. |
 | `perplexicodeKilo.agent.contextStrategy` | `auto` | Thread follow-ups or full self-contained prompts. |
-| `perplexicodeKilo.agent.maxPromptChars` | `60000` | Prompt size limit; older turns are condensed. |
+| `perplexicodeKilo.agent.maxPromptChars` | `38500` | Prompt size limit; older turns are condensed. Capped at `messageCharLimit − 1500`. |
+| `perplexicodeKilo.agent.messageCharLimit` | `40000` | Hard limit of one Perplexity chat message; every request, follow-ups included, stays below it. |
+| `perplexicodeKilo.agent.toolResultMaxChars` | `8000` | One tool result / `read_file` page (≤ 20 % of the prompt); larger outputs go to `.perplexicode/context/`. |
+| `perplexicodeKilo.agent.rulesInlineMaxChars` | `6000` | Inline budget for rules (≤ 15 % of the prompt); longer rules are sent as beginning + outline. |
 | `perplexicodeKilo.agent.permissionMode` | `default` | `default`, `acceptEdits`, `plan` or `bypassPermissions` — same rules as `pcode --permission-mode`. |
 | `perplexicodeKilo.agent.hooks.enabled` | `true` | Run hooks from `.claude/settings.json` / `.perplexicode/settings.json` (project hooks need a trusted workspace). |
 | `perplexicodeKilo.agent.journal.enabled` | `true` | Write the session journal to `~/.perplexicode/sessions` so tasks can be resumed from the CLI. |
@@ -865,7 +947,7 @@ Max models unlock automatically for Max accounts. If a Max model is picked on a 
 
 <a id="migrating-to-40"></a>
 <a id="миграция-на-40"></a>
-<details open>
+<details>
 <summary><strong>Migrating to 4.0</strong> · Eleven behaviour changes since 3.4 · no settings renamed</summary>
 
 ## Migrating to 4.0

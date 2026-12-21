@@ -155,6 +155,12 @@ const suites = [
     outfile: 'release-4.5-ide.test.cjs',
     options: { external: ['vscode', 'puppeteer-core', 'sql.js'] },
   },
+  {
+    // 4.5.1 hotfix: 40 000-char Perplexity message limit, rules digest, read_file paging, context documents.
+    entry: 'release-4.5.1.test.ts',
+    outfile: 'release-4.5.1.test.cjs',
+    options: { external: ['vscode', 'puppeteer-core', 'sql.js'] },
+  },
 ];
 
 const only = process.argv[2];
