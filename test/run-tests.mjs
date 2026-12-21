@@ -161,6 +161,12 @@ const suites = [
     outfile: 'release-4.5.1.test.cjs',
     options: { external: ['vscode', 'puppeteer-core', 'sql.js'] },
   },
+  {
+    // 4.5.2 hotfix: one Perplexity thread per task up to threadContextChars (200 000).
+    entry: 'release-4.5.2.test.ts',
+    outfile: 'release-4.5.2.test.cjs',
+    options: { external: ['vscode', 'puppeteer-core', 'sql.js'] },
+  },
 ];
 
 const only = process.argv[2];

@@ -22,6 +22,15 @@ export const DEFAULT_TOOL_RESULT_MAX_CHARS = 8_000;
 export const DEFAULT_RULES_INLINE_MAX_CHARS = 6_000;
 /** Default maxPromptChars since 4.5.1 (was 60 000). */
 export const DEFAULT_MAX_PROMPT_CHARS = PERPLEXITY_MESSAGE_CHAR_LIMIT - MESSAGE_LIMIT_RESERVE;
+/**
+ * 4.5.2: how much content one Perplexity thread carries before the agent starts a new one.
+ * Counted as everything sent into the thread plus every reply. Below it the thread is continued
+ * with follow-ups (no auto-compaction, no new thread on model or mode switches); at the limit the
+ * transcript is compacted into a summary and the task continues in a fresh thread.
+ */
+export const DEFAULT_THREAD_CONTEXT_CHARS = 200_000;
+/** 4.5.2: requests (messages) one Perplexity thread takes before the task moves to a new one. */
+export const DEFAULT_THREAD_MAX_MESSAGES = 100;
 
 export interface MessageBudgetSettings {
   maxPromptChars: number;
@@ -29,6 +38,8 @@ export interface MessageBudgetSettings {
   toolResultMaxChars?: number;
   rulesInlineMaxChars?: number;
   repoMapMaxChars?: number;
+  threadContextChars?: number;
+  threadMaxMessages?: number;
 }
 
 export interface ResolvedMessageBudget {
@@ -42,6 +53,10 @@ export interface ResolvedMessageBudget {
   rulesInlineMax: number;
   /** Repository map kept in the system prompt. */
   repoMapMax: number;
+  /** Content one Perplexity thread may accumulate before a new thread is started (4.5.2). */
+  threadContextChars: number;
+  /** Requests one Perplexity thread may take before a new thread is started (4.5.2). */
+  threadMaxMessages: number;
 }
 
 function finite(value: unknown, fallback: number): number {
@@ -59,7 +74,9 @@ export function resolveMessageBudget(settings: MessageBudgetSettings): ResolvedM
   const toolResultMax = Math.max(2_000, Math.min(Math.floor(promptBudget * 0.2), Math.floor(finite(settings.toolResultMaxChars, DEFAULT_TOOL_RESULT_MAX_CHARS))));
   const rulesInlineMax = Math.max(1_000, Math.min(Math.floor(promptBudget * 0.15), Math.floor(finite(settings.rulesInlineMaxChars, DEFAULT_RULES_INLINE_MAX_CHARS))));
   const repoMapMax = Math.max(500, Math.min(Math.floor(promptBudget * 0.12), Math.floor(finite(settings.repoMapMaxChars, 6_000))));
-  return { messageLimit, promptBudget, toolResultMax, rulesInlineMax, repoMapMax };
+  const threadContextChars = Math.max(messageLimit, Math.min(2_000_000, Math.floor(finite(settings.threadContextChars, DEFAULT_THREAD_CONTEXT_CHARS))));
+  const threadMaxMessages = Math.max(2, Math.min(1_000, Math.floor(finite(settings.threadMaxMessages, DEFAULT_THREAD_MAX_MESSAGES))));
+  return { messageLimit, promptBudget, toolResultMax, rulesInlineMax, repoMapMax, threadContextChars, threadMaxMessages };
 }
 
 /** Returns a copy of the settings whose maxPromptChars never exceeds what one message can carry. */

@@ -2,6 +2,29 @@
 
 All notable changes to PerplexiCode Kilo. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [4.5.2] - 2026-12-21
+
+Hotfix: one task uses one Perplexity thread for up to 100 messages or 200 000 characters.
+
+### Fixed
+- **A new Perplexity thread on almost every step.** Since 4.5.1 auto-compaction fired at 80 % of `maxPromptChars` (~31 000 characters) and dropped the thread every few steps. It now runs only for self-contained prompts (no live thread, `contextStrategy: full`, context exclusions); a live thread sends only the new step anyway.
+- **Model routing opened a new thread on every role switch.** A follow-up required the same model as the thread. Any model can now continue the thread; the account and the search mode must still match, and a rejected follow-up still falls back to a full resend.
+- **Mode switch reset the thread.** The thread is kept; the next follow-up starts with `[Mode switched to …]` and the new mode instructions, which replace the earlier ones. The follow-up stays inside `messageCharLimit`.
+
+### Added
+- **`perplexicodeKilo.agent.threadMaxMessages`** (default 100, 2 – 1 000; CLI `PCODE_THREAD_MAX_MESSAGES`) and **`perplexicodeKilo.agent.threadContextChars`** (default 200 000, 40 000 – 2 000 000; CLI `PCODE_THREAD_CONTEXT_CHARS`). The agent counts the messages and the characters a thread carries (sent + received). When the thread has `threadMaxMessages` messages or the next message would cross `threadContextChars`, older turns become a structured summary, the task continues in a new thread and the chat shows a notice. Core event `thread_rotated`.
+- **`npm run bench:threads`.** Counts Perplexity threads and characters on a scripted task with the real transport and no network.
+- Diagram `docs/visuals/thread-reuse.png`.
+
+### Measured
+21 requests: Architect, then Code with 14 `read_file` calls, then Debug with 4, routed to different models.
+
+| | 4.5.1 | 4.5.2 |
+| --- | --- | --- |
+| New Perplexity threads | 18 | 1 |
+| Characters sent | 659 357 | 182 650 |
+| Largest message | 38 193 | 15 051 |
+
 ## [4.5.1] - 2026-12-21
 
 Hotfix: every request now fits into one Perplexity chat message.

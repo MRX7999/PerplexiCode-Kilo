@@ -625,6 +625,8 @@ export async function startRemoteCoreServer(options: RemoteCoreServerOptions): P
               contextStrategy: 'auto',
               maxPromptChars: 38500,
               messageCharLimit: 40000,
+              threadContextChars: 200000,
+              threadMaxMessages: 100,
               language: 'auto',
               customInstructions: '',
               modeInstructions: {},

@@ -113,6 +113,9 @@ export interface AgentSettings {
   toolResultMaxChars?: number;
   /** 4.5.1: inline budget for project rules and instructions (default 6 000, ≤ 15% of the prompt). */
   rulesInlineMaxChars?: number;
+  /** 4.5.2: content one Perplexity thread carries before a new thread is started (default 200 000). */
+  threadContextChars?: number;
+  threadMaxMessages?: number;
   language: string;
   customInstructions: string;
   modeInstructions: Record<string, string>;
