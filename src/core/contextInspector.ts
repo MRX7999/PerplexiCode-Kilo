@@ -26,9 +26,12 @@ export interface ContextInspectionItem {
   canExclude: boolean;
   excluded: boolean;
   preview: string;
+  /** 4.6.0: `setup` items open the thread in messages of their own; the rest share the task message. */
+  layer?: 'setup' | 'task';
 }
 
 export interface ContextInspectionReport {
+  /** Size of the task message (of the whole prompt when everything goes out in one message). */
   totalChars: number;
   maxPromptChars: number;
   usageRatio: number;
@@ -37,6 +40,17 @@ export interface ContextInspectionReport {
   compactedCharsSaved: number;
   excludedCount: number;
   items: ContextInspectionItem[];
+  /** 4.6.0: messages that open a new thread before the task (harness, rules, map). */
+  setup?: { messages: number; chars: number };
+}
+
+/** 4.6.0: what already went into setup messages, so the task message does not repeat it. */
+export interface SetupLayer {
+  /** First lines of the task message; they point at the setup. */
+  preamble: string;
+  messages: number;
+  chars: number;
+  repoMapIncluded: boolean;
 }
 
 export interface PromptAssemblyInputs {
@@ -54,6 +68,8 @@ export interface PromptAssemblyInputs {
   autoCompactKeepSteps?: number;
   excludedIds?: ReadonlySet<string>;
   lastCompactionStats?: { before: number; after: number; compactedMessages: number };
+  /** 4.6.0: set when the service files travel in setup messages; the prompt is then the task message. */
+  setupLayer?: SetupLayer;
 }
 
 function safePreview(text: string, maxLen = 140): string {
@@ -131,6 +147,14 @@ function describeMessageLabelAndReason(
   };
 }
 
+const CONVERSATION_HEADER = '==================== CONVERSATION ====================';
+const RESPONSE_HEADER = '==================== NEXT ASSISTANT RESPONSE ====================';
+const CLOSING_INSTRUCTION = 'Respond now as the coding agent. Remember: emit plain Markdown explanation (optional) followed by AT MOST ONE XML tool call (`read_file`, `write_to_file`, `apply_diff`, `search_and_replace`, `insert_content`, `list_files`, `glob_files`, `search_files`, `list_code_definition_names`, `lsp`, `execute_command`, `web_fetch`, `find_skill`, `install_skill`, `ask_followup_question`, `attempt_completion`, `update_todo_list`, `switch_mode`, `new_task`, `use_mcp_tool`, `access_mcp_resource`, `list_mcp_resources`). Wait for the tool result in the next turn before continuing.';
+/** Text around the transcript, including the note about omitted messages. */
+export const PROMPT_FRAME_CHARS = CONVERSATION_HEADER.length + RESPONSE_HEADER.length + CLOSING_INSTRUCTION.length + 110;
+/** Speaker line and separator of one transcript turn. */
+const TURN_FRAME_CHARS = 30;
+
 /**
  * Assembles the exact full prompt for the next LLM turn AND produces the Context Inspector report
  * explaining what goes into the prompt, why, what was compacted/truncated, and what can be excluded.
@@ -139,7 +163,13 @@ export function assembleAndInspectPrompt(inputs: PromptAssemblyInputs): {
   fullPrompt: string;
   systemPrompt: string;
   report: ContextInspectionReport;
+  /** 4.6.0: the harness, rules, MCP list or map had to be shortened to fit next to the task. */
+  systemTrimmed: boolean;
+  /** 4.6.0: messages were shortened or left out to fit. */
+  transcriptCut: boolean;
 } {
+  const setupLayer = inputs.setupLayer;
+  const serviceLayer = setupLayer ? { layer: 'setup' as const } : {};
   const excludedIds = inputs.excludedIds || new Set<string>();
   const maxPromptChars = Math.max(2000, inputs.maxPromptChars);
   const keepSteps = Math.max(1, inputs.autoCompactKeepSteps ?? 4);
@@ -160,7 +190,7 @@ export function assembleAndInspectPrompt(inputs: PromptAssemblyInputs): {
     : 0;
   const pureBaseLen = Math.max(0, inputs.baseSystemPrompt.length - embeddedRulesLen - embeddedMcpLen);
 
-  const systemParts: string[] = [inputs.baseSystemPrompt];
+  const systemParts: string[] = [setupLayer ? setupLayer.preamble : inputs.baseSystemPrompt];
   items.push({
     id: 'system_base',
     category: 'system',
@@ -172,6 +202,7 @@ export function assembleAndInspectPrompt(inputs: PromptAssemblyInputs): {
     canExclude: false,
     excluded: false,
     preview: safePreview(inputs.baseSystemPrompt),
+    ...serviceLayer,
   });
 
   // 2. Workspace / user rules
@@ -194,6 +225,7 @@ export function assembleAndInspectPrompt(inputs: PromptAssemblyInputs): {
       canExclude: true,
       excluded: isExcluded,
       preview: safePreview(inputs.rulesBlock),
+      ...serviceLayer,
     });
   }
 
@@ -217,6 +249,7 @@ export function assembleAndInspectPrompt(inputs: PromptAssemblyInputs): {
       canExclude: true,
       excluded: isExcluded,
       preview: safePreview(inputs.mcpSection),
+      ...serviceLayer,
     });
   }
 
@@ -237,7 +270,7 @@ export function assembleAndInspectPrompt(inputs: PromptAssemblyInputs): {
 
   if (effectiveRepoMap && effectiveRepoMap.trim()) {
     const wrappedRepo = `<repo_map>\n${effectiveRepoMap}\n</repo_map>`;
-    if (repoMapFromSystem && !repoMapExcluded) {
+    if (repoMapFromSystem && !repoMapExcluded && !setupLayer?.repoMapIncluded) {
       systemParts.push(wrappedRepo);
     }
     const omittedFiles = inputs.repoMapOmittedFiles
@@ -258,12 +291,15 @@ export function assembleAndInspectPrompt(inputs: PromptAssemblyInputs): {
       canExclude: true,
       excluded: repoMapExcluded,
       preview: safePreview(effectiveRepoMap),
+      ...(setupLayer?.repoMapIncluded ? serviceLayer : {}),
     });
   }
 
   const systemMaxChars = Math.max(6_000, Math.floor(maxPromptChars * 0.55));
   let systemPrompt = systemParts.join('\n\n');
-  if (systemPrompt.length > systemMaxChars) {
+  const systemTrimmed = systemPrompt.length > systemMaxChars;
+  const setupReport = setupLayer ? { setup: { messages: setupLayer.messages, chars: setupLayer.chars } } : {};
+  if (systemTrimmed) {
     // Trim optional/large system prompt sections so the user's task & latest messages always fit.
     const trimOrder: Array<'mcp' | 'repo_map' | 'rules'> = ['mcp', 'repo_map', 'rules'];
     for (const itemId of trimOrder) {
@@ -329,13 +365,20 @@ export function assembleAndInspectPrompt(inputs: PromptAssemblyInputs): {
         compactedCharsSaved: 0,
         excludedCount: items.filter((i) => i.excluded).length,
         items,
+        ...setupReport,
       },
+      systemTrimmed,
+      transcriptCut: false,
     };
   }
 
-  const budget = Math.max(8_000, maxPromptChars - systemPrompt.length - 400);
+  const budget = Math.max(8_000, maxPromptChars - systemPrompt.length - PROMPT_FRAME_CHARS);
+  const lastIndex = msgs.length - 1;
   const firstMsg = msgs[0];
-  const firstFormatted = formatTurn('USER (TASK)', truncateHead(firstMsg.content, Math.floor(budget * 0.45), messageCutNote));
+  // 4.6.0: the task gives way only to messages that exist: whatever they leave free is its room.
+  const othersChars = msgs.reduce((sum, msg, i) => (i === 0 || excludedIds.has(`msg:${i}`) ? sum : sum + msg.content.length + TURN_FRAME_CHARS), 0);
+  const firstMax = Math.max(Math.floor(budget * 0.45), budget - othersChars - TURN_FRAME_CHARS);
+  const firstFormatted = formatTurn('USER (TASK)', truncateHead(firstMsg.content, firstMax, messageCutNote));
   const firstTruncated = firstFormatted.length < formatTurn('USER (TASK)', firstMsg.content).length;
 
   const selectedTailIndices = new Set<number>();
@@ -344,6 +387,10 @@ export function assembleAndInspectPrompt(inputs: PromptAssemblyInputs): {
 
   let used = firstFormatted.length;
   let omittedMiddleCount = 0;
+  // 4.6.0: the latest message (usually the page the agent has just asked for) may take everything the
+  // task and the call before it leave free, not only half of the room.
+  const callBeforeLatest = lastIndex > 1 ? Math.min(msgs[lastIndex - 1].content.length + TURN_FRAME_CHARS, Math.floor(budget * 0.25)) : 0;
+  const latestMax = Math.max(Math.floor(budget * 0.5), budget - used - callBeforeLatest - TURN_FRAME_CHARS);
 
   for (let i = msgs.length - 1; i >= 1; i -= 1) {
     const id = `msg:${i}`;
@@ -351,18 +398,24 @@ export function assembleAndInspectPrompt(inputs: PromptAssemblyInputs): {
       continue;
     }
     const rawTurn = formatTurn(msgs[i].role === 'assistant' ? 'ASSISTANT' : 'USER', msgs[i].content);
+    const alwaysKept = selectedTailIndices.size < 2;
+    const turnMax = i === lastIndex
+      ? latestMax
+      : alwaysKept
+        ? Math.min(Math.floor(budget * 0.5), Math.max(2_000, budget - used - TURN_FRAME_CHARS))
+        : Math.floor(budget * 0.5);
     const entry = formatTurn(
       msgs[i].role === 'assistant' ? 'ASSISTANT' : 'USER',
-      truncateHead(msgs[i].content, Math.floor(budget * 0.5), messageCutNote)
+      truncateHead(msgs[i].content, turnMax, messageCutNote)
     );
     const wasMiddleTruncated = entry.length < rawTurn.length;
-    if (used + entry.length > budget && selectedTailIndices.size >= 2) {
+    if (used + entry.length + 2 > budget && !alwaysKept) {
       omittedMiddleCount += 1;
       continue;
     }
     selectedTailIndices.add(i);
     renderedByIndex.set(i, { formatted: entry, wasMiddleTruncated });
-    used += entry.length;
+    used += entry.length + 2;
   }
 
   // Record every message item in chronological order for transparent inspection
@@ -458,13 +511,7 @@ export function assembleAndInspectPrompt(inputs: PromptAssemblyInputs): {
     : [];
   const transcript = [firstFormatted, ...omissionNote, ...orderedTail].join('\n\n');
 
-  const fullPrompt = [
-    systemPrompt,
-    '==================== CONVERSATION ====================',
-    transcript,
-    '==================== NEXT ASSISTANT RESPONSE ====================',
-    'Respond now as the coding agent. Remember: emit plain Markdown explanation (optional) followed by AT MOST ONE XML tool call (`read_file`, `write_to_file`, `apply_diff`, `search_and_replace`, `insert_content`, `list_files`, `glob_files`, `search_files`, `list_code_definition_names`, `lsp`, `execute_command`, `web_fetch`, `find_skill`, `install_skill`, `ask_followup_question`, `attempt_completion`, `update_todo_list`, `switch_mode`, `new_task`, `use_mcp_tool`, `access_mcp_resource`, `list_mcp_resources`). Wait for the tool result in the next turn before continuing.',
-  ].join('\n\n');
+  const fullPrompt = [systemPrompt, CONVERSATION_HEADER, transcript, RESPONSE_HEADER, CLOSING_INSTRUCTION].join('\n\n');
 
   return {
     fullPrompt,
@@ -478,7 +525,10 @@ export function assembleAndInspectPrompt(inputs: PromptAssemblyInputs): {
       compactedCharsSaved,
       excludedCount: items.filter((i) => i.excluded).length,
       items,
+      ...setupReport,
     },
+    systemTrimmed,
+    transcriptCut: omittedMiddleCount > 0 || [...renderedByIndex.values()].some((entry) => entry.wasMiddleTruncated),
   };
 }
 
@@ -495,6 +545,9 @@ export function formatContextReportForCli(report: ContextInspectionReport): stri
   const lines: string[] = [
     `Context Inspector: ${report.totalChars} / ${report.maxPromptChars} chars (${pct}%), auto-compact threshold: ${report.autoCompactThresholdChars} chars`,
   ];
+  if (report.setup) {
+    lines.push(`Setup of a new thread: ${report.setup.messages} message(s), ${report.setup.chars} chars, sent once before the task. The numbers above are the task message alone.`);
+  }
   if (report.compactedCharsSaved > 0) {
     lines.push(`Saved by compaction/window: ${report.compactedCharsSaved} chars`);
   }
@@ -508,7 +561,7 @@ export function formatContextReportForCli(report: ContextInspectionReport): stri
           ? 'excluded'
           : 'skipped';
     const exclTag = item.canExclude ? ` [can exclude: ${item.id}]` : ' [required]';
-    lines.push(`- [${statusLabel}] ${item.id} (${item.chars} chars) — ${item.label}${exclTag}`);
+    lines.push(`- [${statusLabel}] ${item.id} (${item.chars} chars${item.layer === 'setup' ? ', setup' : ''}) — ${item.label}${exclTag}`);
     lines.push(`    why: ${item.reason}`);
     if (item.compactionDetail) {
       lines.push(`    compaction: ${item.compactionDetail}`);

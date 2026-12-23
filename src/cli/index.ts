@@ -57,6 +57,7 @@ import {
   ModelRoutingConfig,
   parseModelRouteEntries,
 } from '../core/modelRouting';
+import { normalizeContextLayers } from '../core/messageBudget';
 import { cliStores, parseCookieInput } from '../core/nodeStores';
 import { setWindowsCompat, windowsCompatSetting } from '../core/platform';
 import { OpenAICompatibleProvider, openAIOptionsFromEnv } from '../core/openaiProvider';
@@ -658,6 +659,9 @@ function agentSettings(options: CliOptions): AgentSettings {
     // 4.5.1: one Perplexity message holds ~40 000 chars; see src/core/messageBudget.ts.
     messageCharLimit: Number(process.env.PCODE_MESSAGE_CHAR_LIMIT || 40000),
     toolResultMaxChars: Number(process.env.PCODE_TOOL_RESULT_MAX_CHARS || 8000),
+    // 4.6.0: harness and service files apart from the task; see src/core/contextLayers.ts.
+    contextLayers: normalizeContextLayers(process.env.PCODE_CONTEXT_LAYERS),
+    threadToolResultMaxChars: Number(process.env.PCODE_THREAD_TOOL_RESULT_MAX_CHARS || 16000),
     rulesInlineMaxChars: Number(process.env.PCODE_RULES_INLINE_MAX_CHARS || 6000),
     threadContextChars: Number(process.env.PCODE_THREAD_CONTEXT_CHARS || 200000),
     threadMaxMessages: Number(process.env.PCODE_THREAD_MAX_MESSAGES || 100),

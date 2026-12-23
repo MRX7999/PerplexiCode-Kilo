@@ -124,7 +124,9 @@ const SECRET_VALUE_PATTERNS: RegExp[] = [
   /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/gi,
   /\b(?:pplx-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g,
   /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
-  /([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+:[^/\s@]+@)/gi,
+  // The scheme length is bounded: over a long run without spaces (hex dump, minified code) an unbounded one
+  // is quadratic, and this list runs over every message of every request.
+  /([a-z][a-z0-9+.-]{0,40}:\/\/)([^/\s:@]+:[^/\s@]+@)/gi,
 ];
 
 function escapeRegExp(value: string): string {

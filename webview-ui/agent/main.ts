@@ -29,7 +29,7 @@ interface UiMessage {
   suggestions?: Array<{ text: string; mode?: string }>;
   ask?: { kind: AskKind; resolved: boolean; response?: string; autoApproved?: boolean };
   status?: 'pending' | 'approved' | 'rejected' | 'done' | 'error' | 'running';
-  meta?: { model?: string; account?: string; citations?: string[]; promptChars?: number; followUp?: boolean; durationMs?: number; routeLine?: string; routedRole?: string };
+  meta?: { model?: string; account?: string; citations?: string[]; promptChars?: number; setupChars?: number; setupMessages?: number; followUp?: boolean; durationMs?: number; routeLine?: string; routedRole?: string };
   checkpoint?: { seq: number; restored?: boolean };
 }
 
@@ -234,6 +234,7 @@ interface ContextInspectionItem {
   canExclude: boolean;
   excluded: boolean;
   preview: string;
+  layer?: 'setup' | 'task';
 }
 
 interface ContextInspectionReport {
@@ -245,6 +246,7 @@ interface ContextInspectionReport {
   compactedCharsSaved: number;
   excludedCount: number;
   items: ContextInspectionItem[];
+  setup?: { messages: number; chars: number };
 }
 
 let enhancing = false;
@@ -528,6 +530,7 @@ function messageHtml(message: UiMessage): string {
         meta.account ? escapeHtml(meta.account) : '',
         meta.durationMs ? `${(meta.durationMs / 1000).toFixed(1)}s` : '',
         meta.promptChars ? `${formatNumber(meta.promptChars)} chars` : '',
+        meta.setupMessages ? `setup ${meta.setupMessages} msg, ${formatNumber(meta.setupChars || 0)} chars` : '',
         meta.followUp ? 'thread' : '',
       ].filter(Boolean).join(' · ');
       return `<div class="api-req-wrap"><div class="api-req">${message.partial ? icons.spinner : message.status === 'error' ? `<span class="error-text">${icons.warning}</span>` : icons.api}
@@ -1530,7 +1533,9 @@ function renderSettings(): void {
         </div>
         ${field('maxPromptChars', 'Max prompt size (chars)', 'Older steps are dropped when the prompt is larger; capped at the message limit minus 1 500', number('maxPromptChars', s.maxPromptChars, 8000, 400000))}
         ${field('messageCharLimit', 'Perplexity message limit (chars)', 'One chat message is cut by Perplexity above ~40 000 chars; every request, follow-ups included, stays below this', number('messageCharLimit', s.messageCharLimit ?? 40000, 8000, 400000))}
-        ${field('toolResultMaxChars', 'Tool result / read page (chars)', 'Larger outputs go to .perplexicode/context/ and are read page by page (max 20% of the prompt)', number('toolResultMaxChars', s.toolResultMaxChars ?? 8000, 2000, 100000))}
+        ${field('contextLayers', 'Service files apart from the task', 'Agent instructions, project rules and the project map go into 1 to 3 setup messages at the start of a thread; the task gets a message of its own. Each setup message is one more request. Auto: only when they do not fit next to the task. Off: everything in one message.', select('contextLayers', s.contextLayers || 'auto', [['auto', 'Auto'], ['always', 'Always'], ['off', 'Off']]))}
+        ${field('threadToolResultMaxChars', 'Tool result / read page in a thread (chars)', 'In a live thread a message carries only the latest result, so pages are larger', number('threadToolResultMaxChars', s.threadToolResultMaxChars ?? 16000, 2000, 100000))}
+        ${field('toolResultMaxChars', 'Tool result / read page in a full prompt (chars)', 'Larger outputs go to .perplexicode/context/ and are read page by page (max 20% of the prompt)', number('toolResultMaxChars', s.toolResultMaxChars ?? 8000, 2000, 100000))}
         ${field('rulesInlineMaxChars', 'Inline rules budget (chars)', 'AGENTS.md / CLAUDE.md / rules beyond it are sent as beginning + outline with line numbers (max 15% of the prompt)', number('rulesInlineMaxChars', s.rulesInlineMaxChars ?? 6000, 1000, 60000))}
         ${field('threadContextChars', 'One Perplexity thread up to (chars)', 'The task stays in one thread until it carries this much (sent + received); then it continues in a new thread from a summary', number('threadContextChars', s.threadContextChars ?? 200000, 40000, 2000000))}
         ${field('threadMaxMessages', 'One Perplexity thread up to (messages)', 'The task stays in one thread for this many requests; then it continues in a new thread from a summary', number('threadMaxMessages', s.threadMaxMessages ?? 100, 2, 1000))}
@@ -2480,6 +2485,7 @@ function renderContextModal(): void {
         <div class="ctx-item-head">
           <b class="ctx-item-title">${escapeHtml(item.label)}</b>
           ${stateBadge}
+          ${item.layer === 'setup' && included ? '<span class="badge">setup</span>' : ''}
           <span class="muted small">${item.chars.toLocaleString('en-US')} chars</span>
           <span class="spacer"></span>
           ${actionBtn}
@@ -2501,7 +2507,8 @@ function renderContextModal(): void {
       </div>
       <div class="ctx-meter-wrap">
         <div class="ctx-meter-labels">
-          <span>Sending: <b>${r.totalChars.toLocaleString('en-US')}</b> / ${r.maxPromptChars.toLocaleString('en-US')} chars (${pct}%)</span>
+          <span>${r.setup ? 'Task message' : 'Sending'}: <b>${r.totalChars.toLocaleString('en-US')}</b> / ${r.maxPromptChars.toLocaleString('en-US')} chars (${pct}%)</span>
+          ${r.setup ? `<span class="muted small">Setup of a new thread: ${r.setup.messages} message(s), ${r.setup.chars.toLocaleString('en-US')} chars, sent once before the task</span>` : ''}
           <span class="muted small">Auto-compact threshold: ${r.autoCompactThresholdChars.toLocaleString('en-US')} chars (${thresholdPct}%)${wouldTrigger ? ' · triggers on the next step' : ''}</span>
         </div>
         <div class="ctx-meter"><div class="ctx-meter-fill ${wouldTrigger ? 'warn' : ''}" style="width:${pct}%"></div></div>

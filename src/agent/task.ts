@@ -51,12 +51,13 @@ import { formatProjectFilesNote } from './projectSync';
 import { resolveActionModelSelection, ResolvedActionModel } from '../core/modelRouting';
 import type { ComputeMode } from '../api/types';
 import { buildRouteSummary, CompletionRequest, CompletionResult, ThreadState } from './transport';
-import { getComputeModeOption } from '../api/modelCatalog';
+import { getComputeModeOption, resolveComputeRoute } from '../api/modelCatalog';
 import { computeBackoffWithJitterMs } from '../api/rotationEngine';
-import { checkAutoCompactThreshold, structuredAutoCompact } from '../core/compaction';
-import { assembleAndInspectPrompt, ContextInspectionReport } from '../core/contextInspector';
-import { enforceMessageLimit, MESSAGE_LIMIT_RESERVE, resolveMessageBudget, withMessageBudget } from '../core/messageBudget';
-import { digestRules, documentizeToolResult, documentizeUserText } from '../core/contextDocuments';
+import { checkAutoCompactThreshold, estimateMessagesChars, structuredAutoCompact, StructuredCompactionResult } from '../core/compaction';
+import { assembleAndInspectPrompt, ContextInspectionReport, PROMPT_FRAME_CHARS } from '../core/contextInspector';
+import { buildModeBrief, buildSetupMessages, rememberInstructions, SetupPlan, taskMessagePreamble, ThreadInstructions } from '../core/contextLayers';
+import { ContextLayersMode, enforceMessageLimit, MESSAGE_LIMIT_RESERVE, normalizeContextLayers, resolveMessageBudget, withMessageBudget } from '../core/messageBudget';
+import { digestRules, documentizeToolResult, documentizeUserText, writeContextDocument } from '../core/contextDocuments';
 import { collectWorkspaceReviewDiff, runCrossModelReview } from '../core/crossReview';
 import { scrubSecretsFromText } from '../core/diagnostics';
 import { evaluatePermission } from '../core/permissions';
@@ -82,6 +83,11 @@ import {
 
 export interface CompletionProvider {
   complete(request: CompletionRequest): Promise<CompletionResult>;
+  /**
+   * 4.6.0: the provider sends Perplexity chat messages (one holds ~40 000 characters) and can open a
+   * thread with setup messages. Without it every request stays one self-contained prompt.
+   */
+  readonly supportsSetup?: boolean;
 }
 
 /** MCP resource entry as shown to the model. */
@@ -210,6 +216,34 @@ function fullAutoRefusalText(rule: string, reason: string): string {
   return `${FULL_AUTO_PREFIX} Not done: ${reason} (rule: ${rule}). Full Auto never asks, so this is final for this task. Do not retry it or work around it; choose another approach, or finish and report it in the result.`;
 }
 
+/** 4.6.0: what a request carries besides the task and the transcript. Collected once per request. */
+interface ServiceContext {
+  /** Project rules from the first to the last line. */
+  rules: string;
+  /** The same rules within the inline budget of a self-contained prompt. */
+  rulesInline: string;
+  /** Rule files that are shortened in `rulesInline`. */
+  digested: string[];
+  /** Instructions of the mode and of the user. */
+  instructions: string[];
+  mcp: string;
+  repoMap?: string;
+  repoMapOmittedFiles?: number;
+  /** System prompt around the given project rules. */
+  renderHarness: (rules: string) => string;
+}
+
+type AssembledPrompt = ReturnType<typeof assembleAndInspectPrompt>;
+
+/** 4.6.0: everything one request may send, depending on what the transport can use. */
+interface RequestPrompts {
+  service: ServiceContext;
+  /** Everything in one message; always valid on its own. */
+  single: AssembledPrompt;
+  /** Setup messages plus a task message. Set when one message is too small for both. */
+  layered?: { plan: SetupPlan; task: AssembledPrompt };
+}
+
 export class AgentTask {
   readonly id: string;
   readonly parentId?: string;
@@ -274,8 +308,10 @@ export class AgentTask {
   /** Avoids repeating the same Project Mode info/skip notice on every single turn. */
   private lastProjectNotice = '';
   private lastRulesDigestNotice = '';
-  /** 4.5.2: the mode changed inside a live thread; the next follow-up carries the new instructions. */
-  private pendingModeBrief = false;
+  /** 4.6.0: what the live thread was told; lets a mode switch send only the difference. */
+  private threadInstructions?: ThreadInstructions;
+  /** 4.6.0: how many read-only calls of one reply share the next message. */
+  private readsInMessage = 1;
 
   constructor(private readonly options: TaskOptions) {
     const restore = options.restore;
@@ -290,7 +326,7 @@ export class AgentTask {
       this.uiMessages = (restore.uiMessages || []).map((message) => ({ ...message, partial: false }));
       this.todos = restore.todos || [];
       this.checkpoints = restore.checkpoints || [];
-      this.thread = restore.thread;
+      this.thread = restore.thread && { ...restore.thread, mode: restore.thread.mode || restore.mode };
       this.completionResult = restore.completionResult;
       this.lastModelId = restore.modelId;
       for (const excludedId of restore.excludedContextIds || []) {
@@ -383,7 +419,7 @@ export class AgentTask {
       return;
     }
     const repoExtra = await this.maybeExpandInlineRepoMention(text);
-    const content = await this.withEnvironment(`<task>\n${this.fitUserText(text)}\n</task>${this.fitToolOutput('mentions', repoExtra + extra)}`, true);
+    const content = await this.withEnvironment(`<task>\n${this.fitUserText(text)}\n</task>${this.fitMentions(repoExtra + extra, text)}`, true);
     this.apiMessages.push({ role: 'user', content, ts: Date.now() });
     await this.loop();
   }
@@ -418,16 +454,16 @@ export class AgentTask {
       return;
     }
     const repoExtra = await this.maybeExpandInlineRepoMention(text);
-    const content = await this.withEnvironment(`<user_message>\n${this.fitUserText(text)}\n</user_message>${this.fitToolOutput('mentions', repoExtra + extra)}`, false);
+    const content = await this.withEnvironment(`<user_message>\n${this.fitUserText(text)}\n</user_message>${this.fitMentions(repoExtra + extra, text)}`, false);
     this.apiMessages.push({ role: 'user', content, ts: Date.now() });
     await this.loop();
   }
 
   /** F12: Returns a detailed inspection of what will go into the next LLM request and why. */
   async inspectContext(): Promise<ContextInspectionReport> {
-    const settings = this.options.getSettings();
-    const assembled = await this.assemblePromptForTurn(settings);
-    return assembled.report;
+    const settings = withMessageBudget(this.options.getSettings());
+    const { single, layered } = await this.buildPrompts(settings, this.resolveTurnModel(settings).selection, 'inspect');
+    return (layered?.task || single).report;
   }
 
   /** F12: Excludes or re-includes a context item (`rules`, `mcp`, `repo_map`, `msg:<idx>`) from future turns. */
@@ -698,12 +734,10 @@ export class AgentTask {
     if (mode === this.mode) {
       return;
     }
-    this.mode = mode;
     // 4.5.2: keep the Perplexity thread; the next follow-up carries the new mode's instructions
-    // instead of opening a new thread on every Architect → Code → Debug switch.
-    if (this.thread) {
-      this.pendingModeBrief = true;
-    }
+    // (thread.mode differs from this.mode) instead of opening a new thread on every
+    // Architect → Code → Debug switch.
+    this.mode = mode;
     this.rulesCache = undefined;
     this.emitEvent({ type: 'mode', mode });
     this.options.callbacks.onModeChanged?.(this, mode);
@@ -799,7 +833,7 @@ export class AgentTask {
             const extra = await this.checkPrompt(mergedText);
             if (extra !== null) {
               const repoExtra = await this.maybeExpandInlineRepoMention(mergedText);
-              const content = await this.withEnvironment(`<user_message>\n${this.fitUserText(mergedText)}\n</user_message>${this.fitToolOutput('mentions', repoExtra + extra)}`, false);
+              const content = await this.withEnvironment(`<user_message>\n${this.fitUserText(mergedText)}\n</user_message>${this.fitMentions(repoExtra + extra, mergedText)}`, false);
               this.apiMessages.push({ role: 'user', content, ts: Date.now() });
               continue;
             }
@@ -844,46 +878,28 @@ export class AgentTask {
     return `\n\n<repo_map>\n${map.text}\n</repo_map>`;
   }
 
-  private async assemblePromptForTurn(settings: AgentSettings): Promise<{
-    fullPrompt: string;
-    systemPrompt: string;
-    report: ContextInspectionReport;
-    droppedMessages: number;
-  }> {
+  /** 4.6.0: rules, MCP list, project map and harness for the current mode. */
+  private async collectServiceContext(settings: AgentSettings): Promise<ServiceContext> {
     const selection = this.options.getSelection();
     const mode = this.modeConfig;
+    const host = this.options.host;
     const webSearch = selection.webSearch !== undefined
       ? selection.webSearch
       : settings.webSearch === 'always' ? true : settings.webSearch === 'never' ? false : mode.webSearchDefault;
     const budget = resolveMessageBudget(settings);
-    const customLen = (mode.customInstructions || '').length + (settings.modeInstructions[mode.slug] || '').length + (settings.customInstructions || '').length;
+    const instructions = [mode.customInstructions, settings.modeInstructions[mode.slug], settings.customInstructions]
+      .filter((text): text is string => Boolean(text));
+    const customLen = instructions.reduce((sum, text) => sum + text.length, 0);
+    const rules = await this.getRules();
     // 4.5.1: AGENTS.md / CLAUDE.md / rules beyond the inline budget become outline + head + path.
-    const rulesDigest = digestRules({
-      rules: await this.getRules(),
-      cwd: this.options.host.cwd,
-      maxChars: Math.max(1_000, budget.rulesInlineMax - customLen),
-    });
-    const rawRules = rulesDigest.text;
-    if (rulesDigest.digested.length > 0 && this.lastRulesDigestNotice !== rulesDigest.digested.join('|')) {
-      this.lastRulesDigestNotice = rulesDigest.digested.join('|');
-      this.say({
-        type: 'info',
-        text: `Project rules exceed the inline budget (${budget.rulesInlineMax} chars): ${rulesDigest.digested.join(', ')} sent as outline + beginning; the agent reads the rest with read_file.`,
-      });
-    }
-    const rawMcp = await this.mcpSection();
-    const rulesAndInstructions = [
-      mode.customInstructions,
-      settings.modeInstructions[mode.slug],
-      settings.customInstructions,
-      rawRules,
-    ].filter(Boolean).join('\n\n');
+    const inline = digestRules({ rules, cwd: host.cwd, maxChars: Math.max(1_000, budget.rulesInlineMax - customLen) });
+    const mcp = await this.mcpSection();
 
     const rulesExcluded = this.excludedContextIds.has('rules');
     const mcpExcluded = this.excludedContextIds.has('mcp');
-    const baseSystemPrompt = buildSystemPrompt({
+    const renderHarness = (rulesText: string) => buildSystemPrompt({
       mode,
-      cwd: this.options.host.cwd,
+      cwd: host.cwd,
       settings: {
         customInstructions: rulesExcluded ? '' : settings.customInstructions,
         modeInstructions: rulesExcluded ? {} : settings.modeInstructions,
@@ -891,62 +907,138 @@ export class AgentTask {
         maxPromptChars: settings.maxPromptChars,
         diffEnabled: settings.diffEnabled,
       },
-      rules: rulesExcluded ? '' : rawRules,
+      rules: rulesExcluded ? '' : rulesText,
       webSearch,
-      mcpSection: mcpExcluded ? '' : rawMcp,
+      mcpSection: mcpExcluded ? '' : mcp,
       autoSkills: settings.autoSkills,
       fullAuto: settings.fullAuto,
     });
 
-    let repoMapBlock: string | undefined;
+    let repoMap: string | undefined;
     let repoMapOmittedFiles: number | undefined;
     const hasInlineRepoMap = this.apiMessages.some((m) => m.content.includes('<repo_map>'));
-    if (settings.repoMapEnabled && !hasInlineRepoMap && !isBroadScanRoot(this.options.host.cwd)) {
-      const host = this.options.host;
+    if (settings.repoMapEnabled && !hasInlineRepoMap && !isBroadScanRoot(host.cwd)) {
       const editedInTask = [...new Set(this.checkpoints.map((cp) => toPosixRelative(host.cwd, cp.path)))];
-      const latestQuery = this.apiMessages[0]?.content || this.title;
       const mapResult = await buildRepoMap({
         cwd: host.cwd,
         maxChars: budget.repoMapMax,
         activeFile: host.activeFile?.(),
         openFiles: host.openTabs?.() || host.visibleFiles?.(),
         changedFiles: editedInTask.length > 0 ? editedInTask : undefined,
-        queryText: latestQuery,
+        queryText: this.apiMessages[0]?.content || this.title,
       });
-      repoMapBlock = mapResult.text;
+      repoMap = mapResult.text;
       repoMapOmittedFiles = mapResult.omittedFiles;
     }
+    return { rules, rulesInline: inline.text, digested: inline.digested, instructions, mcp, repoMap, repoMapOmittedFiles, renderHarness };
+  }
 
-    const assembled = assembleAndInspectPrompt({
-      baseSystemPrompt,
+  /** One message with everything in it or, with `plan`, the task message that follows the setup. */
+  private assemblePrompt(settings: AgentSettings, service: ServiceContext, messages: readonly ApiMessage[], plan?: SetupPlan): AssembledPrompt {
+    const rules = plan ? service.rules : service.rulesInline;
+    return assembleAndInspectPrompt({
+      baseSystemPrompt: service.renderHarness(rules),
       systemIncludesRulesAndMcp: true,
-      rulesBlock: rulesAndInstructions || undefined,
-      mcpSection: rawMcp || undefined,
-      repoMapBlock,
+      rulesBlock: [...service.instructions, rules].filter(Boolean).join('\n\n') || undefined,
+      mcpSection: service.mcp || undefined,
+      repoMapBlock: service.repoMap,
       repoMapReason: settings.repoMapEnabled
         ? 'Added automatically by repoMapEnabled (active file and current diff first)'
         : 'Added by an @repo mention in the message',
-      repoMapOmittedFiles,
-      messages: this.apiMessages,
+      repoMapOmittedFiles: service.repoMapOmittedFiles,
+      messages,
       maxPromptChars: settings.maxPromptChars,
       autoCompactThresholdRatio: settings.autoCompactThreshold ?? 0.8,
       autoCompactKeepSteps: settings.autoCompactKeepSteps ?? 4,
       excludedIds: this.excludedContextIds,
       lastCompactionStats: this.lastCompactionStats,
+      setupLayer: plan && {
+        preamble: taskMessagePreamble(plan),
+        messages: plan.messages.length,
+        chars: plan.messages.reduce((sum, message) => sum + message.length, 0),
+        repoMapIncluded: plan.repoMapIncluded,
+      },
     });
-
-    const droppedMessages = assembled.report.items.filter((item) => item.status === 'omitted').length;
-    return {
-      fullPrompt: assembled.fullPrompt,
-      systemPrompt: assembled.systemPrompt,
-      report: assembled.report,
-      droppedMessages,
-    };
   }
 
-  private maybeAutoCompact(systemChars: number, settings: AgentSettings, force = false): boolean {
+  private fitPrompt(settings: AgentSettings, service: ServiceContext, messages: readonly ApiMessage[], plan?: SetupPlan): AssembledPrompt {
+    const { promptBudget } = resolveMessageBudget(settings);
+    let maxPromptChars = settings.maxPromptChars;
+    let assembled = this.assemblePrompt(settings, service, messages, plan);
+    // The assembler keeps a few minimums (system prompt floor, last two steps); when they add up
+    // to more than one message, rebuild with a tighter budget instead of letting Perplexity cut it.
+    for (let shrink = 0; shrink < 3 && assembled.fullPrompt.length > promptBudget; shrink += 1) {
+      maxPromptChars = Math.max(6_000, maxPromptChars - (assembled.fullPrompt.length - promptBudget) - 1_000);
+      assembled = this.assemblePrompt({ ...settings, maxPromptChars }, service, messages, plan);
+    }
+    return assembled;
+  }
+
+  /**
+   * 4.6.0: whether requests of this task may put the harness and service files into setup messages.
+   * Setup messages belong to a thread, so requests that never reuse one keep everything in one message.
+   */
+  private layersMode(settings: AgentSettings, selection: ModelSelection): ContextLayersMode {
+    const mode = normalizeContextLayers(settings.contextLayers);
+    if (mode === 'off' || !this.options.provider.supportsSetup || !this.canReuseThread(settings)) {
+      return 'off';
+    }
+    return resolveComputeRoute(selection.baseModelId, selection.thinking, selection.computeMode).searchMode === 'search' ? mode : 'off';
+  }
+
+  private canReuseThread(settings: AgentSettings): boolean {
+    return settings.contextStrategy !== 'full' && this.excludedContextIds.size === 0;
+  }
+
+  /**
+   * 4.6.0: builds what a new thread would get. The service files move into setup messages when one
+   * message cannot hold them next to the task and the transcript; when even that is not enough, older
+   * turns are compacted. A live thread already holds the history, so there (`live`) all of this is
+   * only the fallback for a thread that breaks, and the transcript itself stays as it is.
+   */
+  private async buildPrompts(
+    settings: AgentSettings,
+    selection: ModelSelection,
+    purpose: 'new' | 'rotated' | 'live' | 'inspect'
+  ): Promise<RequestPrompts> {
+    const service = await this.collectServiceContext(settings);
+    const layers = this.layersMode(settings, selection);
+    const plan = layers === 'off'
+      ? undefined
+      : buildSetupMessages({
+          renderHarness: service.renderHarness,
+          rules: service.rules,
+          cwd: this.options.host.cwd,
+          repoMap: service.repoMap,
+          messageMax: resolveMessageBudget(settings).promptBudget,
+        });
+    const build = (messages: readonly ApiMessage[]): RequestPrompts => {
+      const single = this.fitPrompt(settings, service, messages);
+      const crowded = service.digested.length > 0
+        || single.systemTrimmed
+        || single.transcriptCut
+        || single.report.totalChars >= single.report.autoCompactThresholdChars;
+      return plan && (layers === 'always' || crowded)
+        ? { service, single, layered: { plan, task: this.fitPrompt(settings, service, messages, plan) } }
+        : { service, single };
+    };
+    const prompts = build(this.apiMessages);
+    if (purpose === 'inspect') {
+      return prompts;
+    }
+    const compacted = this.compactTranscript((prompts.layered?.task || prompts.single).systemPrompt.length, settings, purpose === 'rotated');
+    if (!compacted) {
+      return prompts;
+    }
+    if (purpose !== 'live') {
+      this.applyCompaction(compacted);
+    }
+    return build(compacted.messages);
+  }
+
+  /** Summarizes older turns when the prompt is over the threshold (or `force`d). Changes nothing itself. */
+  private compactTranscript(systemChars: number, settings: AgentSettings, force: boolean): StructuredCompactionResult | undefined {
     const thresholdRatio = settings.autoCompactThreshold ?? 0.8;
-    const keepSteps = settings.autoCompactKeepSteps ?? 4;
     const check = checkAutoCompactThreshold({
       systemChars,
       messages: this.apiMessages,
@@ -956,17 +1048,35 @@ export class AgentTask {
     // `force`: the thread hit threadContextChars; the new thread starts from a summary (unless
     // auto-compaction is switched off with autoCompactThreshold = 0).
     if (!(check.shouldCompact || (force && thresholdRatio > 0))) {
-      return false;
+      return undefined;
     }
-    const compacted = structuredAutoCompact({
-      messages: this.apiMessages,
-      todos: this.todos,
-      keepSteps,
-      maxSummaryChars: Math.max(1500, Math.floor(settings.maxPromptChars * 0.2)),
-    });
-    if (compacted.compactedMessages === 0 || compacted.after >= compacted.before) {
-      return false;
+    // The assembler gives the first message 45 % of the room next to the system prompt, or more when
+    // the other messages leave it free.
+    const room = Math.max(8_000, settings.maxPromptChars - systemChars - PROMPT_FRAME_CHARS);
+    // 4.6.0: steps that do not fit are summarized; the window used to drop them without a trace.
+    for (let keepSteps = Math.max(1, Math.floor(settings.autoCompactKeepSteps ?? 4)); keepSteps >= 1; keepSteps -= 1) {
+      const compacted = structuredAutoCompact({
+        messages: this.apiMessages,
+        todos: this.todos,
+        keepSteps,
+        maxSummaryChars: Math.max(1500, Math.floor(settings.maxPromptChars * 0.2)),
+        maxEnvelopeChars: Math.floor(room * 0.45),
+        maxTotalChars: room,
+      });
+      if (compacted.compactedMessages === 0) {
+        if (estimateMessagesChars(this.apiMessages) <= room) {
+          return undefined;
+        }
+        continue;
+      }
+      if (keepSteps === 1 || estimateMessagesChars(compacted.messages) <= room) {
+        return compacted.after < compacted.before ? compacted : undefined;
+      }
     }
+    return undefined;
+  }
+
+  private applyCompaction(compacted: StructuredCompactionResult): void {
     this.apiMessages = compacted.messages;
     this.lastCompactionStats = {
       before: compacted.before,
@@ -979,7 +1089,45 @@ export class AgentTask {
       type: 'info',
       text: `Context auto-compacted (${compacted.before} → ${compacted.after} chars, last ${compacted.keptSteps} steps kept).`,
     });
-    return true;
+  }
+
+  /** 4.6.0: tells the user when rule files did not go out in full. */
+  private noteShortenedRules(prompts: RequestPrompts, settings: AgentSettings): void {
+    const files = prompts.layered ? prompts.layered.plan.digested : prompts.service.digested;
+    const key = `${prompts.layered ? 'setup' : 'inline'}:${files.join('|')}`;
+    if (files.length === 0 || this.lastRulesDigestNotice === key) {
+      return;
+    }
+    this.lastRulesDigestNotice = key;
+    this.say({
+      type: 'info',
+      text: prompts.layered
+        ? `Project rules are longer than the setup messages allow: ${files.join(', ')} sent as outline + beginning; the agent reads the rest with read_file.`
+        : `Project rules exceed the inline budget (${resolveMessageBudget(settings).rulesInlineMax} chars): ${files.join(', ')} sent as outline + beginning; the agent reads the rest with read_file.`,
+    });
+  }
+
+  /** 4.6.0: what a live thread has to hear after a mode switch; empty when nothing changed for it. */
+  private modeBrief(prompts: RequestPrompts, settings: AgentSettings, selection: ModelSelection): string {
+    const mode = this.modeConfig;
+    if (!this.thread || this.thread.mode === mode.slug) {
+      return '';
+    }
+    const full = `[Mode switched to ${mode.name} (${mode.slug}). The instructions below replace the earlier system instructions of this thread; follow them from now on.]\n\n${prompts.single.systemPrompt}\n\n[End of the updated instructions. Latest message:]\n\n`;
+    const previous = this.threadInstructions;
+    if (!previous || this.layersMode(settings, selection) === 'off') {
+      return full;
+    }
+    const latest = this.apiMessages[this.apiMessages.length - 1]?.content.length || 0;
+    const brief = buildModeBrief({
+      mode,
+      previous,
+      harness: prompts.service.renderHarness(''),
+      rules: prompts.service.rules,
+      cwd: this.options.host.cwd,
+      maxChars: Math.max(6_000, resolveMessageBudget(settings).promptBudget - latest - 1_000),
+    });
+    return brief.length < full.length ? brief : full;
   }
 
   private resolveTurnModel(settings: AgentSettings): ResolvedActionModel {
@@ -1017,7 +1165,7 @@ export class AgentTask {
       // 4.5.2: one Perplexity thread is used until it carries threadContextChars (200 000 by
       // default). Before, auto-compaction at 80 % of maxPromptChars (~31k since 4.5.1) dropped the
       // thread every few steps, so almost every task opened several new Perplexity threads.
-      const threadReusable = settings.contextStrategy !== 'full' && this.excludedContextIds.size === 0;
+      const threadReusable = this.canReuseThread(settings);
       let threadRotated = false;
       if (this.thread && threadReusable) {
         const used = this.thread.contextChars || 0;
@@ -1028,7 +1176,6 @@ export class AgentTask {
         const messagesFull = sent >= messageBudget.threadMaxMessages;
         if (charsFull || messagesFull) {
           this.thread = undefined;
-          this.pendingModeBrief = false;
           threadRotated = true;
           this.say({
             type: 'info',
@@ -1045,20 +1192,9 @@ export class AgentTask {
           });
         }
       }
-      let built = await this.assemblePromptForTurn(settings);
-      const threadLive = Boolean(this.thread) && threadReusable;
       // Inside a live thread Perplexity already holds the history: compaction would only throw the
       // thread away. It runs for self-contained prompts and when a full thread is rotated.
-      if (!threadLive && this.maybeAutoCompact(built.systemPrompt.length, settings, threadRotated)) {
-        built = await this.assemblePromptForTurn(settings);
-      }
-      // The assembler keeps a few minimums (system prompt floor, last two steps); when they add up
-      // to more than one message, rebuild with a tighter budget instead of letting Perplexity cut it.
-      for (let shrink = 0; shrink < 3 && built.fullPrompt.length > messageBudget.promptBudget; shrink += 1) {
-        const overflow = built.fullPrompt.length - messageBudget.promptBudget;
-        built = await this.assemblePromptForTurn({ ...settings, maxPromptChars: Math.max(6_000, settings.maxPromptChars - overflow - 1_000) });
-      }
-      const full = { prompt: built.fullPrompt, droppedMessages: built.droppedMessages };
+      const prompts = await this.buildPrompts(settings, selection, threadRotated ? 'rotated' : this.thread && threadReusable ? 'live' : 'new');
       let projectCollectionUuid: string | undefined;
       let projectAccountId: string | undefined;
       let projectAttachments: string[] | undefined;
@@ -1113,24 +1249,24 @@ export class AgentTask {
       }
 
       const latest = this.apiMessages[this.apiMessages.length - 1];
-      const allowThread = this.excludedContextIds.size === 0 && settings.contextStrategy !== 'full';
-      const modeBrief = this.pendingModeBrief && allowThread && this.thread
-        ? `[Mode switched to ${mode.name} (${mode.slug}). The instructions below replace the earlier system instructions of this thread; follow them from now on.]\n\n${built.systemPrompt}\n\n[End of the updated instructions. Latest message:]\n\n`
-        : '';
-      const followUpBase = allowThread && this.thread && latest?.role === 'user'
-        ? modeBrief + buildFollowUpPrompt(latest, `Current mode: ${mode.slug}.`, messageBudget.messageLimit - MESSAGE_LIMIT_RESERVE - projectNote.length - modeBrief.length)
-        : undefined;
       // Last line of defence: never hand Perplexity a message it will cut at the end.
-      const fullGuard = enforceMessageLimit(projectNote ? `${full.prompt}\n\n${projectNote}` : full.prompt, messageBudget.messageLimit);
-      const fullPromptText = fullGuard.prompt;
-      const followGuard = followUpBase !== undefined
-        ? enforceMessageLimit(projectNote ? `${followUpBase}\n\n${projectNote}` : followUpBase, messageBudget.messageLimit)
+      const guard = (text: string) => enforceMessageLimit(projectNote ? `${text}\n\n${projectNote}` : text, messageBudget.messageLimit);
+      const continues = Boolean(threadReusable && this.thread && latest?.role === 'user');
+      const modeBrief = continues ? this.modeBrief(prompts, settings, selection) : '';
+      const followUp = continues
+        ? guard(modeBrief + buildFollowUpPrompt(latest, `Current mode: ${mode.slug}.`, messageBudget.messageLimit - MESSAGE_LIMIT_RESERVE - projectNote.length - modeBrief.length))
         : undefined;
-      const followUpPrompt = followGuard?.prompt;
-      if (fullGuard.cut > 0 || (followGuard && followGuard.cut > 0)) {
+      const full = guard(prompts.single.fullPrompt);
+      const task = prompts.layered ? guard(prompts.layered.task.fullPrompt) : undefined;
+      const setup = prompts.layered && task ? { messages: prompts.layered.plan.messages, workPrompt: task.prompt } : undefined;
+      if (!followUp) {
+        this.noteShortenedRules(prompts, settings);
+      }
+      const trimmed = (followUp || task || full).cut;
+      if (trimmed > 0) {
         this.say({
           type: 'info',
-          text: `Message trimmed by ${Math.max(fullGuard.cut, followGuard?.cut || 0)} chars to stay under the ${messageBudget.messageLimit}-character Perplexity limit.`,
+          text: `Message trimmed by ${trimmed} chars to stay under the ${messageBudget.messageLimit}-character Perplexity limit.`,
         });
       }
 
@@ -1177,8 +1313,9 @@ export class AgentTask {
       this.emitEvent({ type: 'request_start', model: selection.baseModelId });
       try {
         const result = await this.options.provider.complete({
-          fullPrompt: fullPromptText,
-          followUpPrompt,
+          fullPrompt: full.prompt,
+          setup,
+          followUpPrompt: followUp?.prompt,
           thread: this.thread,
           baseModelId: selection.baseModelId,
           thinking: selection.thinking,
@@ -1212,7 +1349,8 @@ export class AgentTask {
           reportedModel: result.meta?.reportedModel,
         });
         this.status.routeLine = routeSummary.line;
-        this.status.requestCount += 1;
+        const setupMessages = result.setupMessages || 0;
+        this.status.requestCount += 1 + setupMessages;
         this.apiRetries = 0;
         this.requestsSinceLimitPrompt += 1;
         this.lastModelId = selection.baseModelId;
@@ -1223,11 +1361,19 @@ export class AgentTask {
         this.thread = nextThread
           ? {
               ...nextThread,
-              contextChars: carried + (result.promptChars || 0) + (result.text?.length || 0),
-              messages: carriedMessages + 1,
+              contextChars: carried + (result.setupChars || 0) + (result.promptChars || 0) + (result.text?.length || 0),
+              messages: carriedMessages + setupMessages + 1,
+              // The mode this request was built for: the user may have switched while it was running.
+              mode: mode.slug,
             }
           : undefined;
-        this.pendingModeBrief = false;
+        if (!result.usedFollowUp || modeBrief) {
+          // A new thread knows what it was opened with, unless the system prompt had to be shortened.
+          const complete = result.usedFollowUp || setupMessages > 0 || !prompts.single.systemTrimmed;
+          this.threadInstructions = complete
+            ? rememberInstructions(prompts.service.renderHarness(''), prompts.service.rules, result.usedFollowUp ? this.threadInstructions : undefined)
+            : undefined;
+        }
         reqMessage.partial = false;
         reqMessage.meta = {
           ...reqMessage.meta,
@@ -1235,6 +1381,8 @@ export class AgentTask {
           account: result.accountAlias,
           citations: result.citations.slice(0, 20),
           promptChars: result.promptChars,
+          setupChars: result.setupChars,
+          setupMessages: result.setupMessages,
           followUp: result.usedFollowUp,
           durationMs: Date.now() - startedAt,
           routeLine: routeSummary.line,
@@ -1247,6 +1395,8 @@ export class AgentTask {
           model: result.modelLabel,
           account: result.accountAlias,
           promptChars: result.promptChars,
+          setupChars: result.setupChars,
+          setupMessages: result.setupMessages,
           durationMs: Date.now() - startedAt,
           followUp: result.usedFollowUp,
           ok: true,
@@ -1262,7 +1412,7 @@ export class AgentTask {
         reqMessage.partial = false;
         this.emit(reqMessage);
         const typed = error as Error & { kind?: string; rule?: string };
-        this.emitEvent({ type: 'request_end', model: selection.baseModelId, promptChars: full.prompt.length, durationMs: Date.now() - startedAt, followUp: Boolean(followUpPrompt), ok: false, error: typed.message });
+        this.emitEvent({ type: 'request_end', model: selection.baseModelId, promptChars: (followUp || task || full).prompt.length, durationMs: Date.now() - startedAt, followUp: Boolean(followUp), ok: false, error: typed.message });
         if (this.abortController.signal.aborted || typed.kind === 'aborted') {
           this.removeMessage(reqMessage);
           return undefined;
@@ -1369,7 +1519,11 @@ export class AgentTask {
       return 'continue';
     }
 
-    const result_ = await this.executeGated(tool, settings);
+    // 4.6.0: results of batched reads share one message, so each gets its part of it.
+    this.readsInMessage = batch.length + 1;
+    const result_ = await this.executeGated(tool, settings).finally(() => {
+      this.readsInMessage = 1;
+    });
     if (result_ === 'stop') {
       return 'stop';
     }
@@ -1379,7 +1533,10 @@ export class AgentTask {
         return 'stop';
       }
       const before = this.apiMessages.length;
-      const outcome = await this.executeGated(extra, settings);
+      this.readsInMessage = batch.length + 1;
+      const outcome = await this.executeGated(extra, settings).finally(() => {
+        this.readsInMessage = 1;
+      });
       const added = this.apiMessages.splice(before);
       if (added.length > 0) {
         this.appendToLastUser(`\n\n${added.map((message) => message.content).join('\n\n')}`);
@@ -1459,31 +1616,69 @@ export class AgentTask {
    * output is saved to .perplexicode/context/ and the conversation keeps its head plus a pointer
    * (read_file path + start_line), instead of losing the middle.
    */
-  private fitToolOutput(toolName: string, output: string, settings?: AgentSettings): string {
-    const budget = resolveMessageBudget(settings || this.options.getSettings());
-    if (output.length <= budget.toolResultMax) {
+  private fitToolOutput(toolName: string, output: string, settings?: AgentSettings, max = this.pageMax(settings)): string {
+    if (output.length <= max) {
       return output;
     }
     if (toolName === 'read_file') {
       // readFileTool already pages by characters; this only guards very wide numbered lines.
-      return documentizeToolResult({ cwd: '', toolName, result: output, maxChars: budget.toolResultMax }).text;
+      return documentizeToolResult({ cwd: '', toolName, result: output, maxChars: max }).text;
     }
-    return documentizeToolResult({ cwd: this.options.host.cwd, toolName, result: output, maxChars: budget.toolResultMax }).text;
+    return documentizeToolResult({ cwd: this.options.host.cwd, toolName, result: output, maxChars: max }).text;
+  }
+
+  /**
+   * 4.6.0: size of one tool result or read_file page right now. A follow-up in a live thread carries
+   * nothing else, so its pages are larger; a self-contained prompt shares the message with the harness.
+   */
+  private pageMax(settings: AgentSettings = this.options.getSettings()): number {
+    const budget = resolveMessageBudget(settings);
+    const live = Boolean(this.thread) && this.canReuseThread(settings);
+    const page = live && this.layersPossible(settings) ? budget.threadToolResultMax : budget.toolResultMax;
+    if (this.readsInMessage <= 1) {
+      return page;
+    }
+    const room = live ? budget.promptBudget - 2_500 : Math.floor(budget.promptBudget / 2);
+    return Math.max(2_000, Math.min(page, Math.floor(room / this.readsInMessage)));
+  }
+
+  private layersPossible(settings: AgentSettings): boolean {
+    return this.layersMode(settings, this.resolveTurnModel(settings).selection) !== 'off';
   }
 
   private pushToolResult(toolName: string, detail: string | undefined, result: string, extra?: { images?: string[] }): void {
-    const budget = resolveMessageBudget(this.options.getSettings());
     // Safety net for the ~40 other call sites: nothing larger than one page enters the transcript.
-    const bounded = result.length > budget.toolResultMax + 2_000 ? this.fitToolOutput(toolName, result) : result;
+    const page = this.pageMax();
+    const bounded = result.length > page + 2_000 ? this.fitToolOutput(toolName, result, undefined, page) : result;
     const content = formatToolResult(toolName, detail, bounded);
     void extra;
     this.apiMessages.push({ role: 'user', content, ts: Date.now() });
   }
 
-  /** 4.5.1: a pasted log or spec larger than one page becomes a context document plus its beginning. */
+  /**
+   * 4.5.1: a pasted log or spec larger than one page becomes a context document plus its beginning.
+   * 4.6.0: with layers the task has a message of its own, so twice as much stays in it word for word;
+   * the saved copy is for later, when the task has been compacted.
+   */
   private fitUserText(text: string): string {
-    const budget = resolveMessageBudget(this.options.getSettings());
-    return documentizeUserText(this.options.host.cwd, text, budget.toolResultMax);
+    const settings = this.options.getSettings();
+    const budget = resolveMessageBudget(settings);
+    const cwd = this.options.host.cwd;
+    if (text.length <= budget.toolResultMax || text.length > budget.threadToolResultMax || !this.layersPossible(settings)) {
+      return documentizeUserText(cwd, text, this.layersPossible(settings) ? budget.threadToolResultMax : budget.toolResultMax);
+    }
+    const saved = writeContextDocument(cwd, 'user-message', text, 'md');
+    return saved ? `${text}\n\n[This text is also saved in ${saved}.]` : text;
+  }
+
+  /** Files and hook context attached to a user message: they share it with the text and the environment. */
+  private fitMentions(attached: string, userText: string): string {
+    const settings = this.options.getSettings();
+    const budget = resolveMessageBudget(settings);
+    const room = this.layersPossible(settings)
+      ? Math.max(budget.toolResultMax, Math.min(budget.threadToolResultMax, budget.promptBudget - Math.min(userText.length, budget.threadToolResultMax) - 10_000))
+      : budget.toolResultMax;
+    return this.fitToolOutput('mentions', attached, settings, room);
   }
 
   private appendToLastUser(text: string): void {
@@ -2003,7 +2198,7 @@ export class AgentTask {
     try {
       let output: string;
       if (tool.name === 'read_file') {
-        output = (await readFileTool(host, absPath, { startLine, endLine, maxLines: settings.maxReadLines, maxChars: resolveMessageBudget(settings).toolResultMax })).text;
+        output = (await readFileTool(host, absPath, { startLine, endLine, maxLines: settings.maxReadLines, maxChars: this.pageMax(settings) })).text;
       } else if (tool.name === 'list_files') {
         output = await listFilesTool(host, absPath, params.recursive === 'true');
       } else if (tool.name === 'search_files') {

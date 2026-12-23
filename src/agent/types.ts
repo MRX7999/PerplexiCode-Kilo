@@ -63,7 +63,7 @@ export interface UiMessage {
   suggestions?: Array<{ text: string; mode?: string }>;
   ask?: { kind: AskKind; resolved: boolean; response?: 'yes' | 'no' | 'message'; autoApproved?: boolean };
   status?: 'pending' | 'approved' | 'rejected' | 'done' | 'error' | 'running';
-  meta?: { model?: string; account?: string; citations?: string[]; promptChars?: number; followUp?: boolean; durationMs?: number; routeLine?: string; routedRole?: string };
+  meta?: { model?: string; account?: string; citations?: string[]; promptChars?: number; setupChars?: number; setupMessages?: number; followUp?: boolean; durationMs?: number; routeLine?: string; routedRole?: string };
   checkpoint?: { seq: number; restored?: boolean };
   images?: string[];
 }
@@ -116,6 +116,14 @@ export interface AgentSettings {
   /** 4.5.2: content one Perplexity thread carries before a new thread is started (default 200 000). */
   threadContextChars?: number;
   threadMaxMessages?: number;
+  /**
+   * 4.6.0: where the harness and service files (AGENTS.md, rules, project map) travel. `auto` (default)
+   * moves them into setup messages when they do not fit next to the task, `always` does so for every
+   * new thread, `off` keeps everything in one message.
+   */
+  contextLayers?: 'auto' | 'always' | 'off';
+  /** 4.6.0: one tool result / read_file page inside a live thread (default 16 000). */
+  threadToolResultMaxChars?: number;
   language: string;
   customInstructions: string;
   modeInstructions: Record<string, string>;

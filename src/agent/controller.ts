@@ -35,6 +35,7 @@ import {
 } from './projectSync';
 import { CoreBridge } from './coreBridge';
 import { compactMessages } from '../core/compaction';
+import { compactLimits, normalizeContextLayers } from '../core/messageBudget';
 import { buildDiagnosticBundle, serializeDiagnosticBundle } from '../core/diagnostics';
 import { loadSettings } from '../core/settings';
 import {
@@ -856,6 +857,8 @@ export class AgentController implements vscode.Disposable {
       maxPromptChars: clamp(config.get<number>('maxPromptChars', 38500), 8000, 400000),
       messageCharLimit: clamp(config.get<number>('messageCharLimit', 40000), 8000, 400000),
       toolResultMaxChars: clamp(config.get<number>('toolResultMaxChars', 8000), 2000, 100000),
+      contextLayers: normalizeContextLayers(config.get<string>('contextLayers', 'auto')),
+      threadToolResultMaxChars: clamp(config.get<number>('threadToolResultMaxChars', 16000), 2000, 100000),
       rulesInlineMaxChars: clamp(config.get<number>('rulesInlineMaxChars', 6000), 1000, 60000),
       threadContextChars: clamp(config.get<number>('threadContextChars', 200000), 40000, 2000000),
       threadMaxMessages: clamp(config.get<number>('threadMaxMessages', 100), 2, 1000),
@@ -1124,7 +1127,13 @@ export class AgentController implements vscode.Disposable {
       routing: this.getSettings().modelRouting,
       role: 'compact',
     }).selection;
-    const compacted = await compactMessages({ provider: this.transport, selection: compactSelection, messages: task.apiMessages, focus });
+    const compacted = await compactMessages({
+      provider: this.transport,
+      selection: compactSelection,
+      messages: task.apiMessages,
+      focus,
+      ...compactLimits(this.getSettings()),
+    });
     task.replaceHistory(compacted.messages);
     this.core.onEvent(task, { type: 'compacted', before: compacted.before, after: compacted.after });
     task.say({ type: 'info', text: `Context compacted: ${compacted.before} → ${compacted.after} messages.` });

@@ -18,6 +18,13 @@ export const PERPLEXITY_MESSAGE_CHAR_LIMIT = 40_000;
 export const MESSAGE_LIMIT_RESERVE = 1_500;
 /** Default size of one tool result / read_file page kept in the conversation. */
 export const DEFAULT_TOOL_RESULT_MAX_CHARS = 8_000;
+/**
+ * 4.6.0: default size of one tool result / read_file page inside a live thread. A follow-up carries
+ * nothing but the latest message, so it has room for far more than a self-contained prompt.
+ */
+export const DEFAULT_THREAD_TOOL_RESULT_MAX_CHARS = 16_000;
+/** 4.6.0: how many setup messages (harness, rules, project map) one thread may start with. */
+export const MAX_SETUP_MESSAGES = 3;
 /** Default inline budget for AGENTS.md, CLAUDE.md, .kilocode/rules and custom instructions. */
 export const DEFAULT_RULES_INLINE_MAX_CHARS = 6_000;
 /** Default maxPromptChars since 4.5.1 (was 60 000). */
@@ -32,10 +39,24 @@ export const DEFAULT_THREAD_CONTEXT_CHARS = 200_000;
 /** 4.5.2: requests (messages) one Perplexity thread takes before the task moves to a new one. */
 export const DEFAULT_THREAD_MAX_MESSAGES = 100;
 
+/**
+ * 4.6.0: where the harness and service files travel.
+ *  - auto: in separate setup messages when one message cannot hold them together with the task;
+ *  - always: in separate setup messages for every new thread;
+ *  - off: everything in one message, as before 4.6.
+ */
+export type ContextLayersMode = 'auto' | 'always' | 'off';
+
+export function normalizeContextLayers(value: unknown): ContextLayersMode {
+  return value === 'always' || value === 'off' ? value : 'auto';
+}
+
 export interface MessageBudgetSettings {
   maxPromptChars: number;
+  contextLayers?: ContextLayersMode;
   messageCharLimit?: number;
   toolResultMaxChars?: number;
+  threadToolResultMaxChars?: number;
   rulesInlineMaxChars?: number;
   repoMapMaxChars?: number;
   threadContextChars?: number;
@@ -49,6 +70,8 @@ export interface ResolvedMessageBudget {
   promptBudget: number;
   /** One tool result or one read_file page. */
   toolResultMax: number;
+  /** 4.6.0: one tool result or read_file page while the task runs inside a live thread. */
+  threadToolResultMax: number;
   /** Rules / instructions kept inline in the system prompt. */
   rulesInlineMax: number;
   /** Repository map kept in the system prompt. */
@@ -72,11 +95,21 @@ export function resolveMessageBudget(settings: MessageBudgetSettings): ResolvedM
   //   system prompt ≤ 55% (base 8–17k + rules ≤ 15% + repo map ≤ 12% + MCP), transcript ≥ 45%,
   //   one tool result / read_file page ≤ 20% so the task and the last two steps always fit.
   const toolResultMax = Math.max(2_000, Math.min(Math.floor(promptBudget * 0.2), Math.floor(finite(settings.toolResultMaxChars, DEFAULT_TOOL_RESULT_MAX_CHARS))));
+  // A toolResultMaxChars lowered below its default is a request for small pages: keep it in threads too.
+  const wantsSmallPages = finite(settings.toolResultMaxChars, DEFAULT_TOOL_RESULT_MAX_CHARS) < DEFAULT_TOOL_RESULT_MAX_CHARS;
+  const threadToolResultMax = wantsSmallPages
+    ? toolResultMax
+    : Math.max(toolResultMax, Math.min(promptBudget - 4_000, Math.floor(finite(settings.threadToolResultMaxChars, DEFAULT_THREAD_TOOL_RESULT_MAX_CHARS))));
   const rulesInlineMax = Math.max(1_000, Math.min(Math.floor(promptBudget * 0.15), Math.floor(finite(settings.rulesInlineMaxChars, DEFAULT_RULES_INLINE_MAX_CHARS))));
   const repoMapMax = Math.max(500, Math.min(Math.floor(promptBudget * 0.12), Math.floor(finite(settings.repoMapMaxChars, 6_000))));
   const threadContextChars = Math.max(messageLimit, Math.min(2_000_000, Math.floor(finite(settings.threadContextChars, DEFAULT_THREAD_CONTEXT_CHARS))));
   const threadMaxMessages = Math.max(2, Math.min(1_000, Math.floor(finite(settings.threadMaxMessages, DEFAULT_THREAD_MAX_MESSAGES))));
-  return { messageLimit, promptBudget, toolResultMax, rulesInlineMax, repoMapMax, threadContextChars, threadMaxMessages };
+  return { messageLimit, promptBudget, toolResultMax, threadToolResultMax, rulesInlineMax, repoMapMax, threadContextChars, threadMaxMessages };
+}
+
+/** 4.6.0: how `/compact` may send a long transcript with these settings (see compactMessages). */
+export function compactLimits(settings: MessageBudgetSettings): { messageMax: number; layers: boolean } {
+  return { messageMax: resolveMessageBudget(settings).promptBudget, layers: normalizeContextLayers(settings.contextLayers) !== 'off' };
 }
 
 /** Returns a copy of the settings whose maxPromptChars never exceeds what one message can carry. */
@@ -96,9 +129,19 @@ export interface HeadCut {
   totalLines: number;
 }
 
+/** A cut inside a surrogate pair would send two broken characters. */
+export function safeCut(text: string, index: number): number {
+  const code = text.charCodeAt(index - 1);
+  return index > 1 && code >= 0xd800 && code <= 0xdbff ? index - 1 : index;
+}
+
 /**
  * Keeps the head of `text` up to `maxChars`, cut at a line boundary. Unlike truncateMiddle it never
  * drops content between two kept parts, so the reader always knows where to continue.
+ *
+ * A long line (one pasted paragraph, minified code, JSON) is cut inside when stopping before it would
+ * leave more than a quarter of the room empty. `lastLine` counts whole lines only, so whoever
+ * continues at `lastLine + 1` reads the cut line again from its start.
  */
 export function cutHead(text: string, maxChars: number): HeadCut {
   const lines = text.split('\n');
@@ -116,11 +159,10 @@ export function cutHead(text: string, maxChars: number): HeadCut {
     }
     used += add;
   }
-  if (kept === 0) {
-    // One huge line (minified code, JSON): keep a raw prefix of it.
-    return { text: text.slice(0, limit), truncated: true, lastLine: 0, totalLines };
+  if (kept === 0 || limit - used > limit * 0.25) {
+    return { text: text.slice(0, safeCut(text, limit)), truncated: true, lastLine: kept, totalLines };
   }
-  return { text: lines.slice(0, kept).join('\n'), truncated: true, lastLine: kept, totalLines };
+  return { text: text.slice(0, used), truncated: true, lastLine: kept, totalLines };
 }
 
 /** Head cut with an explicit continuation note appended. The result never exceeds maxChars. */

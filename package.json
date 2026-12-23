@@ -2,7 +2,7 @@
   "name": "perplexicode-kilo",
   "displayName": "PerplexiCode Kilo",
   "description": "Kilo Code-style autonomous coding agent (Code / Architect / Ask / Debug / Orchestrator / Review modes, multi-model action routing, tools, diffs, checkpoints, auto-approve) powered by your Perplexity Pro/Max subscription and its latest models.",
-  "version": "4.5.2",
+  "version": "4.6.0",
   "publisher": "MRX7999",
   "engines": {
     "vscode": "^1.85.0"
@@ -630,7 +630,29 @@
           "default": 8000,
           "minimum": 2000,
           "maximum": 100000,
-          "description": "Size of one tool result and one read_file page (capped at 20% of the prompt). Larger outputs are saved to .perplexicode/context/ and the agent reads them page by page."
+          "description": "Size of one tool result and one read_file page in a self-contained prompt (capped at 20% of the prompt). Larger outputs are saved to .perplexicode/context/ and the agent reads them page by page. Inside a live thread threadToolResultMaxChars applies; a value below 8000 is used in both cases."
+        },
+        "perplexicodeKilo.agent.contextLayers": {
+          "type": "string",
+          "default": "auto",
+          "enum": [
+            "auto",
+            "always",
+            "off"
+          ],
+          "enumDescriptions": [
+            "Use setup messages when the service files do not fit into one message next to the task",
+            "Start every new Perplexity thread with setup messages",
+            "Everything in one message, as before 4.6.0"
+          ],
+          "description": "Keeps agent instructions, project rules (AGENTS.md and the like) and the project map apart from the task: a new Perplexity thread starts with 1 to 3 setup messages, then the task gets a message of its own. Each setup message is one more request."
+        },
+        "perplexicodeKilo.agent.threadToolResultMaxChars": {
+          "type": "number",
+          "default": 16000,
+          "minimum": 2000,
+          "maximum": 100000,
+          "description": "Size of one tool result and one read_file page inside a live Perplexity thread, where a message carries nothing else (with contextLayers auto or always)."
         },
         "perplexicodeKilo.agent.threadContextChars": {
           "type": "number",
@@ -972,7 +994,8 @@
     "build:bridge": "node scripts/build-bridge.mjs",
     "test:core": "node ./test/run-tests.mjs core",
     "bench:budget": "node scripts/bench-message-budget.mjs",
-    "bench:threads": "node scripts/bench-thread-reuse.mjs"
+    "bench:threads": "node scripts/bench-thread-reuse.mjs",
+    "bench:layers": "node scripts/bench-context-layers.mjs"
   },
   "devDependencies": {
     "@types/node": "^20.11.0",

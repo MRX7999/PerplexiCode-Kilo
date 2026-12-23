@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900" fill="none" role="img" aria-labelledby="cl-title cl-desc">
+  <title id="cl-title">Harness and service files are separated from the task in 4.6.0</title>
+  <desc id="cl-desc">Measured on a project with an AGENTS.md of 13 859 characters and 96 files. In 4.5.2 the message with the task held 15 328 characters of harness, 4 860 of AGENTS.md (only its beginning), 3 936 of project map and 89 of task, so 15 787 of 40 000 characters were free for code. In 4.6.0 the harness, the whole AGENTS.md and the project map go into one setup message of 32 384 characters at the start of the thread, the message with the task takes 3 422 characters and 36 578 stay free. Reading six files of 300 lines takes 8 requests instead of 15, one request brings 300 lines of code instead of 150.</desc>
+  <defs>
+    <pattern id="cl-grid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M40 0H0V40" stroke="#26344d" stroke-opacity=".26"/></pattern>
+    <pattern id="cl-free" width="12" height="12" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><path d="M0 0V12" stroke="#5de2e7" stroke-opacity=".28" stroke-width="3"/></pattern>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; }
+      .overline { font-size:24px; font-weight:600; letter-spacing:3px; fill:#9baac0; }
+      .title { font-size:44px; font-weight:650; letter-spacing:-1px; fill:#f3f7fc; }
+      .heading { font-size:28px; font-weight:600; fill:#f3f7fc; }
+      .sub { font-size:24px; font-weight:600; fill:#f3f7fc; }
+      .small { font-size:20px; fill:#d5deea; }
+      .tiny { font-size:18px; fill:#9baac0; }
+      .num { font-size:46px; font-weight:700; }
+      .seg { font-size:19px; font-weight:600; }
+    </style>
+  </defs>
+  <rect width="1600" height="900" rx="24" fill="#0b1020"/>
+  <rect x="1" y="1" width="1598" height="898" rx="23" stroke="#27344a"/>
+  <rect x="1" y="1" width="1598" height="898" rx="23" fill="url(#cl-grid)"/>
+  <text x="56" y="62" class="overline">MEASURED / WHAT ONE MESSAGE HOLDS · 4.5.2 → 4.6.0</text>
+  <text x="56" y="120" class="title">Service files open the thread, the task gets its own message.</text>
+  <path d="M56 152h1488" stroke="#27344a"/>
+  <path d="M300.0 196V442" stroke="#34465d" stroke-width="1" stroke-dasharray="3 6"/>
+  <text x="300.0" y="186" text-anchor="middle" class="tiny">0</text>
+  <path d="M575.0 196V442" stroke="#34465d" stroke-width="1" stroke-dasharray="3 6"/>
+  <text x="575.0" y="186" text-anchor="middle" class="tiny">10k</text>
+  <path d="M850.0 196V442" stroke="#34465d" stroke-width="1" stroke-dasharray="3 6"/>
+  <text x="850.0" y="186" text-anchor="middle" class="tiny">20k</text>
+  <path d="M1125.0 196V442" stroke="#34465d" stroke-width="1" stroke-dasharray="3 6"/>
+  <text x="1125.0" y="186" text-anchor="middle" class="tiny">30k</text>
+  <path d="M1400.0 196V442" stroke="#34465d" stroke-width="1" stroke-dasharray="3 6"/>
+  <text x="1400.0" y="186" text-anchor="middle" class="tiny">40k</text>
+  <text x="1420" y="186" class="tiny">characters</text>
+  <text x="56" y="232" class="sub">4.5.2</text>
+  <text x="56" y="260" class="tiny">message with the task</text>
+  <rect x="300.0" y="206" width="421.5" height="60" rx="8.0" fill="#1c2240" stroke="#a4a6ff" stroke-opacity=".8"/>
+  <text x="510.8" y="243" text-anchor="middle" class="seg" style="fill:#c9caff">harness 15.3k</text>
+  <rect x="721.5" y="206" width="133.7" height="60" rx="8.0" fill="#2a1d14" stroke="#f5b971" stroke-opacity=".8"/>
+  <text x="788.3" y="243" text-anchor="middle" class="seg" style="fill:#f5b971">AGENTS.md*</text>
+  <rect x="855.2" y="206" width="108.2" height="60" rx="8.0" fill="#1b2a3a" stroke="#7fa3c7" stroke-opacity=".8"/>
+  <text x="909.3" y="243" text-anchor="middle" class="seg" style="fill:#b7cbe0">map 3.9k</text>
+  <rect x="963.4" y="206" width="2.4" height="60" rx="1.2" fill="#103a40" stroke="#5de2e7" stroke-opacity=".8"/>
+  <rect x="965.9" y="206" width="434.1" height="60" rx="8" fill="url(#cl-free)" stroke="#5de2e7" stroke-opacity=".7" stroke-dasharray="6 5"/>
+  <rect x="1070.1" y="219" width="225.6" height="34" rx="8" fill="#0b1020"/>
+  <text x="1182.9" y="243" text-anchor="middle" class="seg" style="fill:#5de2e7">15.8k free for code</text>
+  <text x="1420" y="243" class="sub" style="fill:#ff7a7a">24.2k used</text>
+  <text x="56" y="318" class="sub">4.6.0</text>
+  <text x="56" y="346" class="tiny">setup, once per thread</text>
+  <rect x="300.0" y="292" width="387.9" height="60" rx="8.0" fill="#1c2240" stroke="#a4a6ff" stroke-opacity=".8"/>
+  <text x="494.0" y="329" text-anchor="middle" class="seg" style="fill:#c9caff">harness 14.1k</text>
+  <rect x="687.9" y="292" width="375.2" height="60" rx="8.0" fill="#2a1d14" stroke="#f5b971" stroke-opacity=".8"/>
+  <text x="875.5" y="329" text-anchor="middle" class="seg" style="fill:#f5b971">AGENTS.md, all of it</text>
+  <rect x="1063.2" y="292" width="127.4" height="60" rx="8.0" fill="#1b2a3a" stroke="#7fa3c7" stroke-opacity=".8"/>
+  <text x="1126.9" y="329" text-anchor="middle" class="seg" style="fill:#b7cbe0">map 4.6k</text>
+  <text x="1420" y="329" class="sub" style="fill:#9baac0">32.4k</text>
+  <text x="56" y="404" class="sub">4.6.0</text>
+  <text x="56" y="432" class="tiny">message with the task</text>
+  <rect x="300.0" y="378" width="35.4" height="60" rx="8.0" fill="#1c2240" stroke="#a4a6ff" stroke-opacity=".8"/>
+  <rect x="335.4" y="378" width="56.3" height="60" rx="8.0" fill="#1b2a3a" stroke="#7fa3c7" stroke-opacity=".8"/>
+  <rect x="391.7" y="378" width="2.4" height="60" rx="1.2" fill="#103a40" stroke="#5de2e7" stroke-opacity=".8"/>
+  <rect x="394.1" y="378" width="1005.9" height="60" rx="8" fill="url(#cl-free)" stroke="#5de2e7" stroke-opacity=".7" stroke-dasharray="6 5"/>
+  <rect x="784.3" y="391" width="225.6" height="34" rx="8" fill="#0b1020"/>
+  <text x="897.1" y="415" text-anchor="middle" class="seg" style="fill:#5de2e7">36.6k free for code</text>
+  <text x="1420" y="415" class="sub" style="fill:#5de2e7">3.4k used</text>
+  <text x="1208.6" y="329" class="tiny">reply: READY</text>
+  <text x="56" y="470" class="tiny">* only its beginning, the agent had to read the rest · The 3.4k next to the task: a pointer to the setup 1.3k, the file list 2.0k, the task itself 0.1k</text>
+  <path d="M56 496h1488" stroke="#27344a"/>
+  <rect x="56" y="522" width="350" height="222" rx="14" fill="#103a40" stroke="#5de2e7" stroke-opacity=".55"/>
+  <text x="82" y="568" class="heading" style="fill:#5de2e7">Requests</text>
+  <text x="82" y="630" class="num" style="fill:#ff7a7a">15</text>
+  <text x="152" y="630" class="num" style="fill:#9baac0">→</text>
+  <text x="214" y="630" class="num" style="fill:#5de2e7">8</text>
+  <text x="82" y="672" class="small">to read 6 files × 300 lines,</text>
+  <text x="82" y="704" class="small">the setup included</text>
+  <rect x="426" y="522" width="350" height="222" rx="14" fill="#103a40" stroke="#5de2e7" stroke-opacity=".55"/>
+  <text x="452" y="568" class="heading" style="fill:#5de2e7">Code per request</text>
+  <text x="452" y="630" class="num" style="fill:#ff7a7a">150</text>
+  <text x="550" y="630" class="num" style="fill:#9baac0">→</text>
+  <text x="612" y="630" class="num" style="fill:#5de2e7">300</text>
+  <text x="452" y="672" class="small">lines: a page may take</text>
+  <text x="452" y="704" class="small">16 000 chars, not 8 000</text>
+  <rect x="796" y="522" width="350" height="222" rx="14" fill="#1c2240" stroke="#a4a6ff" stroke-opacity=".55"/>
+  <text x="822" y="568" class="heading" style="fill:#a4a6ff">New thread</text>
+  <text x="822" y="610" class="small">After a dropped thread or at</text>
+  <text x="822" y="642" class="small">the 200k limit: setup again,</text>
+  <text x="822" y="674" class="small">then the task word for word</text>
+  <text x="822" y="706" class="small">and the latest steps.</text>
+  <rect x="1166" y="522" width="378" height="222" rx="14" fill="#2a1d14" stroke="#f5b971" stroke-opacity=".55"/>
+  <text x="1192" y="568" class="heading" style="fill:#f5b971">Only when needed</text>
+  <text x="1192" y="610" class="small">A small project still fits one</text>
+  <text x="1192" y="642" class="small">message: no setup, no extra</text>
+  <text x="1192" y="674" class="small">request. If Perplexity refuses</text>
+  <text x="1192" y="706" class="small">the setup: one message.</text>
+  <path d="M56 770h1488" stroke="#27344a"/>
+  <text x="56" y="812" class="tiny">Scenario: AGENTS.md of 13 859 chars, 96 files, project map on, the agent reads 6 files of 300 lines. Real agent loop and transport, simulated Perplexity.</text>
+  <text x="56" y="842" class="tiny">Reproduce: npm run bench:layers · Settings: contextLayers (auto / always / off), threadToolResultMaxChars</text>
+</svg>

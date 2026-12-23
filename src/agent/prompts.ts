@@ -22,7 +22,7 @@ export interface PromptSettings {
 
 const TOOL_DOCS: Record<string, string> = {
   read_file: `## read_file
-Read a file. Output is prefixed with line numbers ("12 | code") which are NOT part of the file. Output is paged: one call returns at most one page (about 8 000 characters) and ends with the start_line to continue from. Read large files page by page or jump with search_files; never expect a whole large file in one result.
+Read a file. Output is prefixed with line numbers ("12 | code") which are NOT part of the file. Output is paged: one call returns at most one page (8 000 to 16 000 characters) and ends with the start_line to continue from. Read large files page by page or jump with search_files; never expect a whole large file in one result.
 Parameters:
 - path: (required) path relative to the workspace root
 - start_line: (optional) 1-based first line

@@ -167,6 +167,12 @@ const suites = [
     outfile: 'release-4.5.2.test.cjs',
     options: { external: ['vscode', 'puppeteer-core', 'sql.js'] },
   },
+  {
+    // 4.6 context layers: harness, rules and project map in setup messages, the task in a message of its own; compaction keeps the task word for word.
+    entry: 'release-4.6.0.test.ts',
+    outfile: 'release-4.6.0.test.cjs',
+    options: { external: ['vscode', 'puppeteer-core', 'sql.js'] },
+  },
 ];
 
 const only = process.argv[2];
