@@ -1,10 +1,16 @@
 import { build } from 'esbuild';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 const outDir = path.join(process.cwd(), 'out', 'test');
 mkdirSync(outDir, { recursive: true });
+
+// Session journals of the tests go to a temporary home, not to the developer's ~/.perplexicode/sessions.
+const home = mkdtempSync(path.join(os.tmpdir(), 'pcode-test-home-'));
+process.on('exit', () => rmSync(home, { recursive: true, force: true }));
+const env = { ...process.env, PERPLEXICODE_HOME: home };
 
 const common = {
   bundle: true,
@@ -189,7 +195,7 @@ for (const suite of suites) {
   }
   const outfile = path.join(outDir, suite.outfile);
   await build({ ...common, ...suite.options, entryPoints: [path.join(process.cwd(), 'test', suite.entry)], outfile });
-  const result = spawnSync(process.execPath, [outfile], { stdio: 'inherit' });
+  const result = spawnSync(process.execPath, [outfile], { stdio: 'inherit', env });
   if (result.status !== 0) {
     console.error(`${suite.entry} failed with exit code ${result.status}`);
     failed = true;
