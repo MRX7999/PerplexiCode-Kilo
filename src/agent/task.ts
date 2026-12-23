@@ -56,7 +56,7 @@ import { computeBackoffWithJitterMs } from '../api/rotationEngine';
 import { checkAutoCompactThreshold, estimateMessagesChars, structuredAutoCompact, StructuredCompactionResult } from '../core/compaction';
 import { assembleAndInspectPrompt, ContextInspectionReport, PROMPT_FRAME_CHARS } from '../core/contextInspector';
 import { buildModeBrief, buildSetupMessages, rememberInstructions, SetupPlan, taskMessagePreamble, ThreadInstructions } from '../core/contextLayers';
-import { ContextLayersMode, enforceMessageLimit, MESSAGE_LIMIT_RESERVE, normalizeContextLayers, resolveMessageBudget, withMessageBudget } from '../core/messageBudget';
+import { ContextLayersMode, enforceMessageLimit, MESSAGE_LIMIT_RESERVE, normalizeContextLayers, resolveMessageBudget, shareOfMessage, withMessageBudget } from '../core/messageBudget';
 import { digestRules, documentizeToolResult, documentizeUserText, writeContextDocument } from '../core/contextDocuments';
 import { collectWorkspaceReviewDiff, runCrossModelReview } from '../core/crossReview';
 import { scrubSecretsFromText } from '../core/diagnostics';
@@ -310,8 +310,10 @@ export class AgentTask {
   private lastRulesDigestNotice = '';
   /** 4.6.0: what the live thread was told; lets a mode switch send only the difference. */
   private threadInstructions?: ThreadInstructions;
-  /** 4.6.0: how many read-only calls of one reply share the next message. */
-  private readsInMessage = 1;
+  /** 4.6.0: batched reads share the next message: what is in it already and about how much the later ones need. */
+  private sharedMessage?: { used: number; later: number[] };
+  /** 4.6.0: settle() waits here for the end of the loop. */
+  private loopWaiters: Array<() => void> = [];
 
   constructor(private readonly options: TaskOptions) {
     const restore = options.restore;
@@ -509,6 +511,23 @@ export class AgentTask {
     }
     this.setState('running');
     pending.resolve(response);
+  }
+
+  /**
+   * 4.6.0: makes a finished task idle: a result that waits for feedback is accepted and the turn gets
+   * to its end. The loop needs a moment for that; /compact and "restore checkpoint" looked at once and
+   * refused with "the task is running" the first time. False: the task works or asks something else.
+   */
+  async settle(): Promise<boolean> {
+    if (this.looping && this.pendingAsk?.kind === 'completion_result') {
+      // A message typed during the last step goes to the model next, so the loop does not end here.
+      const ended = this.queuedUserMessages.length > 0
+        ? undefined
+        : new Promise<void>((resolve) => this.loopWaiters.push(resolve));
+      this.respond(this.pendingAsk.id, { response: 'yes' });
+      await ended;
+    }
+    return !this.looping;
   }
 
   /**
@@ -850,6 +869,7 @@ export class AgentTask {
       }
     } finally {
       this.looping = false;
+      this.loopWaiters.splice(0).forEach((resolve) => resolve());
       if (this.status.state === 'running') {
         this.setState('idle');
       }
@@ -1519,23 +1539,26 @@ export class AgentTask {
       return 'continue';
     }
 
-    // 4.6.0: results of batched reads share one message, so each gets its part of it.
-    this.readsInMessage = batch.length + 1;
+    // 4.6.0: results of batched reads share one message: small files take what they need, large ones split the rest.
+    const needs = await Promise.all(batch.map((call) => this.expectedReadChars(call)));
+    const firstResult = this.apiMessages.length;
+    this.sharedMessage = batch.length > 0 ? { used: 0, later: needs } : undefined;
     const result_ = await this.executeGated(tool, settings).finally(() => {
-      this.readsInMessage = 1;
+      this.sharedMessage = undefined;
     });
     if (result_ === 'stop') {
       return 'stop';
     }
     // Batched read-only calls: results are merged into one USER message, in order.
-    for (const extra of batch) {
+    for (const [index, extra] of batch.entries()) {
       if (this.abortController.signal.aborted) {
         return 'stop';
       }
       const before = this.apiMessages.length;
-      this.readsInMessage = batch.length + 1;
+      const used = this.apiMessages.slice(firstResult).reduce((sum, message) => sum + message.content.length, 0);
+      this.sharedMessage = { used, later: needs.slice(index + 1) };
       const outcome = await this.executeGated(extra, settings).finally(() => {
-        this.readsInMessage = 1;
+        this.sharedMessage = undefined;
       });
       const added = this.apiMessages.splice(before);
       if (added.length > 0) {
@@ -1635,11 +1658,30 @@ export class AgentTask {
     const budget = resolveMessageBudget(settings);
     const live = Boolean(this.thread) && this.canReuseThread(settings);
     const page = live && this.layersPossible(settings) ? budget.threadToolResultMax : budget.toolResultMax;
-    if (this.readsInMessage <= 1) {
+    if (!this.sharedMessage) {
       return page;
     }
-    const room = live ? budget.promptBudget - 2_500 : Math.floor(budget.promptBudget / 2);
-    return Math.max(2_000, Math.min(page, Math.floor(room / this.readsInMessage)));
+    const room = (live ? budget.promptBudget - 2_500 : Math.floor(budget.promptBudget / 2)) - this.sharedMessage.used;
+    return Math.max(2_000, Math.min(page, shareOfMessage(room, this.sharedMessage.later)));
+  }
+
+  /**
+   * 4.6.0: about how many characters a batched call will return. The call may still need an approval,
+   * so the file is not opened: its size plus a third for line numbers. A guess that is too low would
+   * cut a small file, one that is too high only takes a little from the large ones.
+   */
+  private async expectedReadChars(tool: ParsedToolUse): Promise<number> {
+    if (tool.name !== 'read_file') {
+      return Number.POSITIVE_INFINITY; // a list or a search may fill its whole page
+    }
+    const stat = await fs.promises.stat(resolveWorkspacePath(this.options.host.cwd, tool.params.path || '')).catch(() => undefined);
+    if (!stat?.isFile()) {
+      return 500; // an error message
+    }
+    const start = Number(tool.params.start_line) || 1;
+    const end = Number(tool.params.end_line) || 0;
+    const range = end >= start ? (end - start + 1) * 120 : Number.POSITIVE_INFINITY;
+    return 300 + Math.ceil(Math.min(stat.size * 1.35, range));
   }
 
   private layersPossible(settings: AgentSettings): boolean {
@@ -3260,9 +3302,13 @@ export class AgentTask {
     this.options.callbacks.persist?.(this);
   }
 
-  /** Replaces the model transcript (used by /compact). The Perplexity thread is reset. */
-  replaceHistory(messages: ApiMessage[]): void {
-    this.apiMessages = messages;
+  /**
+   * Replaces the model transcript (used by /compact). The Perplexity thread is reset.
+   * `summarized` is how many messages were there when the summary was requested: writing it takes a
+   * while, and what the user typed meanwhile comes after them and stays.
+   */
+  replaceHistory(messages: ApiMessage[], summarized = this.apiMessages.length): void {
+    this.apiMessages = [...messages, ...this.apiMessages.slice(summarized)];
     this.thread = undefined;
     this.rulesCache = undefined;
     this.options.callbacks.persist?.(this);

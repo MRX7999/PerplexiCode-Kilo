@@ -13,6 +13,8 @@ Agent instructions and project files travel apart from the task: they open the t
 - **Long lines were dropped whole.** A paragraph pasted as one line, or minified code, was left out together with everything after it. It is now cut inside the line.
 - **Mode switch repeated the whole system prompt.** The next follow-up carried it next to the latest result. Now it carries what the thread has not seen: role, new tool docs, changed limits, rules of the new mode, and what no longer applies. A switch made while a request was running was lost; it now reaches the model with the next message.
 - **`/compact` sent a long transcript as one message.** Up to 100 000 characters went out at once, so the end and the instruction to summarize were past the limit. The transcript now goes out in parts.
+- **`/compact` refused a finished task the first time.** While the result waited for feedback, the command answered "The task is running" and worked on the second try. Restoring a checkpoint had the same problem.
+- **Files read in one step got small pages of one size.** Each large file had 7 700 characters, also when the message had room left. The follow-up is now shared by need: small files take what they need, the large ones split the rest. Three files of 300 lines read together with two short ones: 270 lines of each instead of 180.
 - **A request failed after a successful session refresh.** The retry was taken for a loop.
 - **Long text without spaces froze the prompt.** One of the secret patterns was quadratic: 200 000 characters of hex took 8 seconds on every request.
 - **Copies of rules pushed out saved tool outputs.** Rules from outside the workspace were written to `.perplexicode/context/` again on every request. The same text now keeps its file.

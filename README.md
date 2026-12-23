@@ -229,8 +229,8 @@ One Perplexity chat message holds about 40 000 characters. Until 4.5.2 the agent
 - **The task stays word for word.** Auto-compaction and a new thread used to keep about 200 characters of it. Now the task (up to 16 000 characters) and your later messages are carried over, next to the summary.
 - **Nothing disappears without a trace.** Steps that do not fit into a new thread are summarized. A long line, such as a paragraph pasted from a document, is cut inside instead of being dropped.
 - **Mode switch.** The thread gets what the new mode changes: role, new tools, limits and rules of that mode. The whole system prompt (~15k) is no longer repeated. A switch made while a request is running is not lost.
-- **Larger pages.** Inside a thread one `read_file` page is up to 16 000 characters, in a self-contained message still 8 000.
-- **`/compact`** sends a long transcript in parts. It used to go out as one message of up to 100 000 characters and lost its end.
+- **Larger pages.** Inside a thread one `read_file` page is up to 16 000 characters, in a self-contained message still 8 000. Files read in one step share the message by need: small ones take what they need, large ones split the rest.
+- **`/compact`** sends a long transcript in parts. It used to go out as one message of up to 100 000 characters and lost its end. A finished task that waits for feedback is compacted at once; it used to take a second try.
 - **Session refresh.** A request goes on after the session has been refreshed; it used to fail.
 - **Context Inspector** shows which items are in the setup and how full the task message is.
 

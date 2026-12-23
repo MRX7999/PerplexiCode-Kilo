@@ -33,6 +33,7 @@ import {
   normalizeContextLayers,
   PERPLEXITY_MESSAGE_CHAR_LIMIT,
   resolveMessageBudget,
+  shareOfMessage,
 } from '../src/core/messageBudget';
 import { NodeAgentHost } from '../src/core/nodeHost';
 import { RemoteCoreClient, startRemoteCoreServer } from '../src/core/remoteCore';
@@ -281,6 +282,29 @@ test('4.6.0 budget: a long line is cut inside instead of being dropped whole (be
   const lines = Array.from({ length: 400 }, (_, i) => `line ${i} ${'x'.repeat(40)}`).join('\n');
   assert.ok(/\nline \d+ x{40}$/.test(cutHead(lines, 5_000).text), 'ordinary text still ends at a line end');
   assert.equal(cutHead(`${'a'.repeat(99)}😀tail`, 100).text, 'a'.repeat(99), 'an emoji is never cut in half');
+});
+
+test('4.6.0 budget: results that share a message split what the small ones leave', () => {
+  assert.equal(shareOfMessage(36_000, []), 36_000);
+  assert.equal(shareOfMessage(36_000, [Infinity, Infinity]), 12_000, 'nothing is known about the others: equal parts');
+  assert.equal(shareOfMessage(36_000, [400, 400, 20_000, 20_000]), Math.floor(35_200 / 3), 'two small files leave their part to three large ones');
+  assert.equal(shareOfMessage(-5, [100]), 0);
+
+  const random = randomSource(46);
+  for (let round = 0; round < 2_000; round += 1) {
+    const room = 5_000 + Math.floor(random() * 40_000);
+    const needs = Array.from({ length: 1 + Math.floor(random() * 9) }, () => Math.floor(random() ** 3 * 30_000) + 1);
+    let used = 0;
+    const taken = needs.map((need, i) => {
+      const got = Math.min(need, shareOfMessage(room - used, needs.slice(i + 1)));
+      used += got;
+      return got;
+    });
+    const total = needs.reduce((sum, need) => sum + need, 0);
+    assert.ok(used <= room, `round ${round}: ${used} of ${room}`);
+    assert.ok(used >= Math.min(total, room) - needs.length, `round ${round}: ${room - used} characters stay unused while a file is cut`);
+    needs.forEach((need, i) => assert.ok(taken[i] === need || taken[i] >= Math.floor(room / needs.length) - 1, `round ${round}: result ${i} got less than an equal part`));
+  }
 });
 
 test('4.6.0 performance: a hex dump or minified line does not freeze the prompt (before: seconds per request)', () => {
@@ -1021,6 +1045,40 @@ test('4.6.0 scenario: up to five batched reads share one follow-up and all arriv
   }
 });
 
+test('4.6.0 scenario: in a batch of reads the small files leave their room to the large ones', async () => {
+  const dir = tempDir();
+  try {
+    const sizes: Record<string, number> = { large0: 300, large1: 300, large2: 300, small0: 12, small1: 12 };
+    Object.entries(sizes).forEach(([name, lines], id) => writeFiles(dir, { [`${name}.ts`]: sourceFile(id, lines) }));
+    writeFiles(dir, { 'long.ts': sourceFile(9, 3_000) });
+    const names = Object.keys(sizes);
+    const seen = (results: string, id: number) => (results.match(new RegExp(`const f${id}_\\d{3,4} = `, 'g')) || []).length;
+    const run = async (calls: string[], contextLayers: 'auto' | 'always' | 'off') => {
+      const server = new FakePerplexity(scripted([calls.join('\n'), DONE]));
+      await makeTask(dir, server.transport(), { settings: { contextLayers }, readBatchSize: () => 5 }).start('Compare the files.');
+      const results = server.sent[server.sent.length - 1].query;
+      assert.ok(results.length <= LIMIT, `${results.length}`);
+      assert.ok(!/message cut at line/.test(results));
+      return results;
+    };
+    for (const contextLayers of ['auto', 'always', 'off'] as const) {
+      for (const order of [[0, 1, 2, 3, 4], [3, 4, 0, 1, 2], [0, 3, 1, 4, 2]]) {
+        const results = await run(order.map((id) => read(`${names[id]}.ts`)), contextLayers);
+        const lines = names.map((_, id) => seen(results, id));
+        assert.deepEqual(lines.slice(3), [12, 12], `${contextLayers} ${order}: small files are whole`);
+        // Equal parts were a fifth of the message each. Without layers a page has 7 700 characters at most.
+        assert.ok(lines.slice(0, 3).every((count) => count >= (contextLayers === 'off' ? 180 : 235)), `${contextLayers} ${order}: ${lines}`);
+      }
+    }
+    const range = (name: string, start: number, end: number) => `<read_file><path>${name}</path><start_line>${start}</start_line><end_line>${end}</end_line></read_file>`;
+    const parts = await run([read('large0.ts'), read('large1.ts'), range('long.ts', 1_501, 1_520), read('no-such-file.ts')], 'always');
+    assert.equal(seen(parts, 9), 20, 'a short range of a long file is whole');
+    assert.ok(parts.includes('File not found: ') && seen(parts, 0) >= 290 && seen(parts, 1) >= 290, `a short range and a missing file take next to nothing: ${seen(parts, 0)}, ${seen(parts, 1)}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('4.6.0 scenario: a long task text keeps twice as much word for word, the rest is saved', async () => {
   const dir = tempDir();
   try {
@@ -1448,6 +1506,112 @@ test('4.6.0 /compact: the session goes on in a new thread that knows the task', 
     // The journal carries the size of the setup, so a live run can be measured afterwards.
     const journal = fs.readdirSync(path.join(home, 'sessions')).filter((name) => name.endsWith('.jsonl')).map((name) => fs.readFileSync(path.join(home, 'sessions', name), 'utf8')).join('\n');
     assert.match(journal, /"type":"request_end"[^\n]*"setupChars":\d{5}[^\n]*"setupMessages":1/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('4.6.0 /compact: works at once on a finished task that waits for feedback (before: "the task is running" the first time)', { timeout: 30_000 }, async () => {
+  const dir = tempDir();
+  try {
+    writeFiles(dir, { 'a.ts': 'export {};\n' });
+    const waitFor = async (condition: () => boolean) => {
+      for (let i = 0; i < 500 && !condition(); i += 1) await new Promise((resolve) => setTimeout(resolve, 2));
+      assert.ok(condition(), 'timed out');
+    };
+    const quiet = (settingsOverride: Partial<AgentSettings> = {}, replies = [read('a.ts'), DONE]) => {
+      const server = new FakePerplexity(scripted(replies));
+      const events: CoreEvent[] = [];
+      const callbacks: TaskCallbacks = { onMessage: () => undefined, onState: () => undefined, onEvent: (_owner, event) => void events.push(event) };
+      return { server, events, task: makeTask(dir, server.transport(), { callbacks, settings: settingsOverride }) };
+    };
+
+    const finished = quiet();
+    assert.equal(await finished.task.settle(), true, 'a task that has not started is idle');
+    const run = finished.task.start('Rename the export. MARK-TASK');
+    await waitFor(() => finished.task.status.askKind === 'completion_result');
+    assert.equal(finished.task.isBusy, true);
+    assert.equal(await finished.task.settle(), true);
+    assert.equal(finished.task.isBusy, false, 'the turn has ended when settle() returns');
+    await run;
+    assert.equal(finished.task.status.state, 'completed');
+    assert.equal(finished.events.filter((event) => event.type === 'completion').length, 1);
+    const compacted = await compactMessages({ provider: finished.server.transport(), selection: { baseModelId: 'turbo', thinking: false, webSearch: false }, messages: finished.task.apiMessages });
+    finished.task.replaceHistory(compacted.messages);
+    assert.equal(await finished.task.settle(), true, 'and once more without a question open');
+    await Promise.all([finished.task.submitUserMessage('Now add a test.'), waitFor(() => finished.task.status.askKind === 'completion_result').then(() => finished.task.settle())]);
+    assert.ok(finished.server.sent[finished.server.sent.length - 1].query.includes('MARK-TASK'), 'the task goes on after it');
+
+    const asking = quiet({ autoApprove: { ...settings().autoApprove, read: false } });
+    const waiting = asking.task.start('Read the file.');
+    await waitFor(() => asking.task.status.askKind === 'tool');
+    const askId = asking.task.status.askId;
+    assert.equal(await asking.task.settle(), false, 'a tool that waits for approval is not approved by /compact');
+    assert.equal(asking.task.status.askId, askId);
+    asking.task.abort();
+    await waiting;
+
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('4.6.0 /compact: a working task is left alone, a message typed during the last step is answered first', { timeout: 30_000 }, async () => {
+  const dir = tempDir();
+  try {
+    let task!: AgentTask;
+    let whileWorking: Promise<boolean> | undefined;
+    const server = new FakePerplexity((_message, index) => {
+      if (index === 0) {
+        whileWorking = task.settle();
+        void task.submitUserMessage('MARK-QUEUED');
+      }
+      return DONE;
+    });
+    task = makeTask(dir, server.transport(), { settings: { contextLayers: 'off' }, callbacks: { onMessage: () => undefined, onState: () => undefined } });
+    const run = task.start('Say hi.');
+    const asked = async () => {
+      for (let i = 0; i < 500 && task.status.askKind !== 'completion_result'; i += 1) await new Promise((resolve) => setTimeout(resolve, 2));
+    };
+    await asked();
+    assert.equal(await whileWorking, false, 'a request is on its way');
+    assert.equal(await task.settle(), false, 'the queued message goes to the model now: compaction has to wait');
+    await asked();
+    assert.ok(server.sent[1].query.includes('MARK-QUEUED'));
+    assert.equal(await task.settle(), true);
+    await run;
+    assert.equal(server.sent.length, 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('4.6.0 /compact: a message typed while the summary is being written is not lost', async () => {
+  const dir = tempDir();
+  const home = tempDir();
+  try {
+    let core!: CoreSession;
+    let typed: Promise<unknown> | undefined;
+    const server = new FakePerplexity((message) => {
+      if (!message.query.startsWith('You are compacting')) return 'All right.';
+      typed = core.run('MARK-MEANWHILE: also rename the header.');
+      return '## Constraints\n- MODEL-SUMMARY';
+    });
+    core = new CoreSession({
+      cwd: dir, home, provider: server.transport(), agentSettings: settings({ contextLayers: 'off' }), selection: { baseModelId: 'turbo', thinking: false, webSearch: false }, mode: 'code',
+      settings: defaultSettings(), journal: false, trustProjectHooks: true, onAsk: async () => ({ response: 'yes' }),
+    });
+    await core.run('Rename the export. MARK-TASK');
+    await core.run('Then add a test.');
+    await core.compact();
+    await typed;
+    const kept = core.root!.apiMessages.map((message) => message.content).join('\n');
+    assert.ok(kept.includes('MODEL-SUMMARY') && kept.includes('MARK-TASK'));
+    assert.equal(kept.split('MARK-MEANWHILE').length, 2, 'the message is in the transcript once');
+    core.root!.replaceHistory(core.root!.apiMessages);
+    await core.run('Go on.');
+    assert.ok(server.sent[server.sent.length - 1].query.includes('MARK-MEANWHILE'), 'the next thread knows about it');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(home, { recursive: true, force: true });

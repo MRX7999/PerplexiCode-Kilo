@@ -107,6 +107,23 @@ export function resolveMessageBudget(settings: MessageBudgetSettings): ResolvedM
   return { messageLimit, promptBudget, toolResultMax, threadToolResultMax, rulesInlineMax, repoMapMax, threadContextChars, threadMaxMessages };
 }
 
+/**
+ * 4.6.0: how much of `room` one result may take when results of the sizes in `later` follow it in the
+ * same message. A result that needs less than an equal part leaves the difference to the larger ones.
+ */
+export function shareOfMessage(room: number, later: number[]): number {
+  const needs = [...later].sort((a, b) => a - b);
+  let left = Math.max(0, room);
+  for (let i = 0; i < needs.length; i += 1) {
+    const equalPart = left / (needs.length - i + 1);
+    if (needs[i] >= equalPart) {
+      return Math.floor(equalPart);
+    }
+    left -= needs[i];
+  }
+  return Math.floor(left);
+}
+
 /** 4.6.0: how `/compact` may send a long transcript with these settings (see compactMessages). */
 export function compactLimits(settings: MessageBudgetSettings): { messageMax: number; layers: boolean } {
   return { messageMax: resolveMessageBudget(settings).promptBudget, layers: normalizeContextLayers(settings.contextLayers) !== 'off' };

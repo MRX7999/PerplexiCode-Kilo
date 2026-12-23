@@ -261,8 +261,9 @@ have an unknown outcome and that it must check the real state before re-running 
 
 Up to `readBatchSize` (default 5, max 9) consecutive read-only calls (`read_file`, `list_files`,
 `search_files`, `list_code_definition_names`) in one model answer run together. Their results go back
-in a single message, which saves model round-trips during exploration. Edits and commands still run
-one at a time.
+in a single message, which saves model round-trips during exploration. The message is shared by need:
+small files take what they need, large ones split the rest and end with the `start_line` to continue
+from. Edits and commands still run one at a time.
 
 </details>
 

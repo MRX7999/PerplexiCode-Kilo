@@ -1116,10 +1116,7 @@ export class AgentController implements vscode.Disposable {
     if (!task) {
       return undefined;
     }
-    if (task.isBusy && task.status.askKind === 'completion_result' && task.status.askId) {
-      task.respond(task.status.askId, { response: 'yes' });
-    }
-    if (task.isBusy && task.status.askKind !== 'completion_result') {
+    if (!(await task.settle())) {
       throw new Error('The task is running; compact it when it is idle.');
     }
     const compactSelection = resolveActionModelSelection({
@@ -1127,6 +1124,7 @@ export class AgentController implements vscode.Disposable {
       routing: this.getSettings().modelRouting,
       role: 'compact',
     }).selection;
+    const summarized = task.apiMessages.length;
     const compacted = await compactMessages({
       provider: this.transport,
       selection: compactSelection,
@@ -1134,7 +1132,7 @@ export class AgentController implements vscode.Disposable {
       focus,
       ...compactLimits(this.getSettings()),
     });
-    task.replaceHistory(compacted.messages);
+    task.replaceHistory(compacted.messages, summarized);
     this.core.onEvent(task, { type: 'compacted', before: compacted.before, after: compacted.after });
     task.say({ type: 'info', text: `Context compacted: ${compacted.before} → ${compacted.after} messages.` });
     this.store.save(task.toJSON());
@@ -1800,10 +1798,7 @@ export class AgentController implements vscode.Disposable {
         break;
       case 'restoreCheckpoint': {
         const task = this.currentTask;
-        if (task && task.isBusy && task.status.askKind === 'completion_result' && task.status.askId) {
-          task.respond(task.status.askId, { response: 'yes' });
-        }
-        if (!task || (task.isBusy && task.status.askKind !== 'completion_result')) {
+        if (!task || !(await task.settle())) {
           void vscode.window.showWarningMessage('PerplexiCode: stop the task before restoring a checkpoint.');
           break;
         }

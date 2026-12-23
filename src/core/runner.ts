@@ -446,6 +446,7 @@ export class CoreSession {
       routing: this.modelRouting,
       role: 'compact',
     }).selection;
+    const summarized = task.apiMessages.length;
     const compacted = await compactMessages({
       provider: this.options.provider,
       selection: compactSelection,
@@ -453,7 +454,7 @@ export class CoreSession {
       focus,
       ...compactLimits(this.options.agentSettings),
     });
-    task.replaceHistory(compacted.messages);
+    task.replaceHistory(compacted.messages, summarized);
     this.handleEvent(task, { type: 'compacted', before: compacted.before, after: compacted.after });
     return { before: compacted.before, after: compacted.after };
   }
