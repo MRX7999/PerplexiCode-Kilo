@@ -1034,12 +1034,16 @@ test('4.6.0 scenario: up to five batched reads share one follow-up and all arriv
       await task.start('Compare the five files.');
       const results = server.sent[server.sent.length - 1].query;
       assert.ok(results.length <= LIMIT);
-      for (let f = 0; f < 5; f += 1) {
-        assert.ok((results.match(new RegExp(`const f${f}_\\d{3} = `, 'g')) || []).length >= 100, `${contextLayers}: file ${f}`);
-      }
+      const lines = Array.from({ length: 5 }, (_, f) => (results.match(new RegExp(`const f${f}_\\d{3} = `, 'g')) || []).length);
+      assert.ok(lines.every((count) => count >= 100), `${contextLayers}: ${lines}`);
+      assert.ok(Math.max(...lines) - Math.min(...lines) <= 10, `${contextLayers}: files of one size get equal parts, the first one too: ${lines}`);
       assert.equal((results.match(/Continue with start_line=\d+/gi) || results.match(/start_line=\d+/g) || []).length, 5, `${contextLayers}: every page says where it continues`);
       assert.ok(!/message cut at line/.test(results), contextLayers);
     }
+    const tiny = new FakePerplexity(scripted([batch, DONE]));
+    await makeTask(dir, tiny.transport(), { settings: { contextLayers: 'always', messageCharLimit: 8_000 }, readBatchSize: () => 5 }).start('Compare the five files.');
+    const first = (tiny.sent[tiny.sent.length - 1].query.match(/const f0_\d{3} = /g) || []).length;
+    assert.ok(first >= 40, `a page is never smaller than 2 000 characters: ${first} lines`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -1073,6 +1077,8 @@ test('4.6.0 scenario: in a batch of reads the small files leave their room to th
     const range = (name: string, start: number, end: number) => `<read_file><path>${name}</path><start_line>${start}</start_line><end_line>${end}</end_line></read_file>`;
     const parts = await run([read('large0.ts'), read('large1.ts'), range('long.ts', 1_501, 1_520), read('no-such-file.ts')], 'always');
     assert.equal(seen(parts, 9), 20, 'a short range of a long file is whole');
+    const capped = await run([read('long.ts'), read('small0.ts')], 'always');
+    assert.ok(seen(capped, 9) >= 300 && seen(capped, 9) <= 400, `threadToolResultMaxChars also holds in a batch: ${seen(capped, 9)} lines`);
     assert.ok(parts.includes('File not found: ') && seen(parts, 0) >= 290 && seen(parts, 1) >= 290, `a short range and a missing file take next to nothing: ${seen(parts, 0)}, ${seen(parts, 1)}`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -1607,7 +1613,8 @@ test('4.6.0 /compact: a message typed while the summary is being written is not 
     await core.compact();
     await typed;
     const kept = core.root!.apiMessages.map((message) => message.content).join('\n');
-    assert.ok(kept.includes('MODEL-SUMMARY') && kept.includes('MARK-TASK'));
+    assert.ok(kept.includes('MODEL-SUMMARY'));
+    assert.equal(kept.split('MARK-TASK').length, 2, 'the summary replaces the old transcript');
     assert.equal(kept.split('MARK-MEANWHILE').length, 2, 'the message is in the transcript once');
     core.root!.replaceHistory(core.root!.apiMessages);
     await core.run('Go on.');
