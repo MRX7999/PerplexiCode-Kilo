@@ -131,6 +131,13 @@ function script(names: string[]): string[] {
   ];
 }
 
+/** First message after the 4.6.0 setup messages (agent instructions, rules, map) of the thread opened at `index`. */
+function taskMessage(calls: ClientCall[], index: number): string {
+  let i = index;
+  while (calls[i].query.startsWith('[PerplexiCode setup ')) i += 1;
+  return calls[i].query;
+}
+
 test('4.5.2: threadContextChars defaults to 200 000 and never drops below one message', () => {
   assert.equal(DEFAULT_THREAD_CONTEXT_CHARS, 200_000);
   assert.equal(resolveMessageBudget({ maxPromptChars: 38_500 }).threadContextChars, 200_000);
@@ -163,7 +170,9 @@ test('4.5.2: one task stays in one Perplexity thread across auto-compaction, mod
     for (const call of calls) assert.ok(call.query.length <= 40_000, `message of ${call.query.length} chars`);
     const brief = calls.find((c) => c.followUp && c.query.includes('[Mode switched to'));
     assert.ok(brief, 'the follow-up after a mode switch carries the new mode instructions');
-    assert.ok(brief!.query.includes('NEXT') || brief!.query.length > 5_000, 'the brief contains the new system prompt');
+    // 4.6.0: the brief carries what differs from the instructions already in the thread, not all of them.
+    assert.match(brief!.query, /# Role\nYou are PerplexiCode, a highly skilled software engineer/, 'the brief names the role of the new mode');
+    assert.match(brief!.query, /## execute_command\n/, 'the brief documents the tools Architect did not have');
     const thread = (task as unknown as { thread?: ThreadState }).thread;
     assert.ok(thread && (thread.contextChars || 0) > 100_000, `thread usage is tracked: ${thread?.contextChars}`);
     assert.equal(thread!.messages, calls.length, 'every request of the thread is counted');
@@ -193,8 +202,7 @@ test('4.5.2: at threadContextChars the task continues in a new thread from a sum
     assert.ok(freshIdx.length >= 2 && freshIdx.length <= calls.length / 2, `threads: ${freshIdx.length} (${pattern})`);
     assert.ok(!pattern.includes('**'), `no thread is used for a single request only (${pattern})`);
     assert.ok(seen.some((m) => m.type === 'info' && /Continuing in a new thread/.test(m.text || '')), 'the rotation is announced');
-    const second = calls[freshIdx[1]].query;
-    assert.match(second, /compacted_context/, 'the new thread starts from the structured summary');
+    assert.match(taskMessage(calls, freshIdx[1]), /compacted_context/, 'the new thread starts from the structured summary');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -221,7 +229,7 @@ test('4.5.2: at threadMaxMessages the task continues in a new thread', async () 
     assert.equal(freshIdx[1], 8, `the first thread takes exactly 8 messages (${pattern})`);
     for (let i = 1; i < freshIdx.length; i++) assert.ok(freshIdx[i] - freshIdx[i - 1] <= 8, pattern);
     assert.ok(seen.some((m) => m.type === 'info' && /8 of 8 messages/.test(m.text || '')), 'the rotation names the message limit');
-    assert.match(calls[8].query, /compacted_context/, 'the new thread starts from the structured summary');
+    assert.match(taskMessage(calls, 8), /compacted_context/, 'the new thread starts from the structured summary');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

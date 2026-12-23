@@ -1,10 +1,16 @@
 import { build } from 'esbuild';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 const outDir = path.join(process.cwd(), 'out', 'test');
 mkdirSync(outDir, { recursive: true });
+
+// Session journals of the tests go to a temporary home, not to the developer's ~/.perplexicode/sessions.
+const home = mkdtempSync(path.join(os.tmpdir(), 'pcode-test-home-'));
+process.on('exit', () => rmSync(home, { recursive: true, force: true }));
+const env = { ...process.env, PERPLEXICODE_HOME: home };
 
 const common = {
   bundle: true,
@@ -167,6 +173,12 @@ const suites = [
     outfile: 'release-4.5.2.test.cjs',
     options: { external: ['vscode', 'puppeteer-core', 'sql.js'] },
   },
+  {
+    // 4.6 context layers: harness, rules and project map in setup messages, the task in a message of its own; compaction keeps the task word for word.
+    entry: 'release-4.6.0.test.ts',
+    outfile: 'release-4.6.0.test.cjs',
+    options: { external: ['vscode', 'puppeteer-core', 'sql.js'] },
+  },
 ];
 
 const only = process.argv[2];
@@ -183,7 +195,7 @@ for (const suite of suites) {
   }
   const outfile = path.join(outDir, suite.outfile);
   await build({ ...common, ...suite.options, entryPoints: [path.join(process.cwd(), 'test', suite.entry)], outfile });
-  const result = spawnSync(process.execPath, [outfile], { stdio: 'inherit' });
+  const result = spawnSync(process.execPath, [outfile], { stdio: 'inherit', env });
   if (result.status !== 0) {
     console.error(`${suite.entry} failed with exit code ${result.status}`);
     failed = true;

@@ -35,6 +35,8 @@ export interface ThreadState extends FollowUpThread {
   contextChars?: number;
   /** 4.5.2: requests sent into this thread so far. */
   messages?: number;
+  /** 4.6.0: mode whose instructions the thread holds; another current mode means it needs an update. */
+  mode?: string;
 }
 
 export interface RouteSummary {
@@ -52,9 +54,25 @@ export interface RetryNotice {
   rule: string;
 }
 
+/**
+ * 4.6.0: context layers of a new thread. The harness, project rules and project map travel in setup
+ * messages of their own, so the task does not share one message limit with them.
+ */
+export interface ThreadSetup {
+  /** Sent in order at the start of the thread, each within one message; the replies are ignored. */
+  messages: string[];
+  /** The task and its context, sent right after the setup into the same thread. */
+  workPrompt: string;
+}
+
 export interface CompletionRequest {
   /** Self-contained prompt (system prompt + full transcript). Always valid on its own. */
   fullPrompt: string;
+  /**
+   * 4.6.0: layers for a new thread. Used in Search mode when the request does not continue an
+   * existing thread; `fullPrompt` stays the fallback when Perplexity does not take the setup.
+   */
+  setup?: ThreadSetup;
   /** Short prompt that only makes sense as a follow-up in an existing Perplexity thread. */
   followUpPrompt?: string;
   thread?: ThreadState;
@@ -86,6 +104,9 @@ export interface CompletionResult {
   thread?: ThreadState;
   usedFollowUp: boolean;
   promptChars: number;
+  /** 4.6.0: characters (sent and received) and messages the setup of a new thread took. */
+  setupChars?: number;
+  setupMessages?: number;
   route?: RouteSummary;
 }
 
@@ -94,6 +115,13 @@ export interface StreamingClient {
 }
 
 export type ClientFactory = (account: AccountSession) => StreamingClient;
+
+/** 4.6.0: thread that has received the setup messages and waits for the task. */
+interface OpenedThread extends FollowUpThread {
+  accountId: string;
+  chars: number;
+  messages: number;
+}
 
 interface Attempt {
   account: AccountSession;
@@ -106,6 +134,37 @@ interface Attempt {
   useFollowUp: boolean;
   retryCount?: number;
   fallbackReason?: string;
+  /** 4.6.0: the setup already went through; retries of the task message reuse this thread. */
+  opened?: OpenedThread;
+  /** 4.6.0: Perplexity did not take the setup; send the self-contained prompt instead. */
+  skipSetup?: boolean;
+  /** The session was refreshed for this request; a second refusal is final. */
+  refreshed?: boolean;
+}
+
+interface ErrorKind {
+  isExpired: boolean;
+  isRateLimit: boolean;
+  isQuota: boolean;
+  isAccessDenied: boolean;
+  isEmpty: boolean;
+  isTruncated: boolean;
+  isNetwork: boolean;
+}
+
+function classifyError(error: Error): ErrorKind {
+  const lowered = error.message.toLowerCase();
+  const flags = error as Error & { isAccessDenied?: boolean; isQuota?: boolean; isRateLimit?: boolean; isSession?: boolean; isCloudflare?: boolean };
+  return {
+    isExpired: Boolean(flags.isSession) || ['session expired', 're-login', 'sign in again', 'authentication'].some((n) => lowered.includes(n)),
+    isRateLimit: Boolean(flags.isRateLimit) || lowered.includes('rate limited') || lowered.includes('429'),
+    isQuota: Boolean(flags.isQuota) || lowered.includes('quota'),
+    isAccessDenied: Boolean(flags.isAccessDenied)
+      || ['rejected by perplexity', 'not available for the current account', 'access denied', 'forbidden', '400'].some((n) => lowered.includes(n)),
+    isEmpty: lowered.includes('empty answer'),
+    isTruncated: lowered.includes('incomplete tool call') || lowered.includes('was cut off') || lowered.includes('disconnected prematurely'),
+    isNetwork: isNetworkErrorMessage(lowered),
+  };
 }
 
 export class TransportError extends Error {
@@ -206,7 +265,11 @@ function defaultSleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 export class PerplexityTransport {
+  /** 4.6.0: tells the agent that this provider can open a thread with setup messages. */
+  readonly supportsSetup = true;
   private emptySourcesRejected = false;
+  /** 4.6.0: the last reply named no thread, so setup messages would be sent for nothing. */
+  private threadIdMissing = false;
 
   constructor(
     private readonly accountManager: AccountManager,
@@ -366,7 +429,13 @@ export class PerplexityTransport {
     requestedComputeLabel: string,
     requestedModelLabel: string
   ): Promise<CompletionResult> {
-    const key = `${attempt.account.id}|${attempt.modelId}|${attempt.searchMode}|${attempt.requestMode}|${attempt.sources.join(',')}|${attempt.useFollowUp}|${attempt.retryCount || 0}`;
+    // 4.6.0: a new Search thread starts with the setup messages, then takes the task message.
+    const setup = !attempt.useFollowUp && !attempt.skipSetup && attempt.searchMode === 'search' && request.setup?.messages.length && !this.threadIdMissing
+      ? request.setup
+      : undefined;
+    let opened = setup && attempt.opened?.accountId === attempt.account.id ? attempt.opened : undefined;
+    const stage = !setup ? 'single' : opened ? 'task' : `setup:${this._sources(false).join(',')}`;
+    const key = `${attempt.account.id}|${attempt.modelId}|${attempt.searchMode}|${attempt.requestMode}|${attempt.sources.join(',')}|${attempt.useFollowUp}|${attempt.retryCount || 0}|${attempt.refreshed ? 'refreshed' : ''}|${stage}`;
     if (tried.has(key)) {
       throw new TransportError('Perplexity rejected every fallback for this request.', 'failed');
     }
@@ -376,23 +445,26 @@ export class PerplexityTransport {
       throw new TransportError('Request cancelled.', 'aborted');
     }
 
-    const prompt = attempt.useFollowUp && request.followUpPrompt ? request.followUpPrompt : request.fullPrompt;
+    const prompt = attempt.useFollowUp && request.followUpPrompt
+      ? request.followUpPrompt
+      : setup ? setup.workPrompt : request.fullPrompt;
     const modelLabel = getModelLabel(attempt.modelId);
     request.onAccount?.(attempt.account.alias, modelLabel);
 
-    const slotWaitMs = this.rotationEngine.getMsUntilAccountSlot(attempt.account.id);
-    if (slotWaitMs > 0) {
-      const rpmCap = this.rotationEngine.getMaxRequestsPerMinute();
-      request.onRetry?.({
-        reason: `Limit of ${rpmCap} req/min for ${attempt.account.alias}, pausing ${Math.ceil(slotWaitMs / 1000)} s`,
-        rule: 'rateLimit.rpm',
-      });
-      await this.sleepFn(slotWaitMs, request.signal);
+    if (setup && !opened) {
+      try {
+        opened = await this._openThread(request, attempt, setup.messages);
+      } catch (rawError) {
+        return this._afterSetupFailure(request, attempt, rawError, tried, requestedComputeLabel, requestedModelLabel);
+      }
+      attempt = { ...attempt, opened };
     }
-    this.rotationEngine.recordRequest(attempt.account.id);
 
+    await this._takeSlot(request, attempt);
     try {
-      const result = await this._stream(request, attempt, prompt);
+      const continued: FollowUpThread | undefined = attempt.useFollowUp ? request.thread : opened;
+      const result = await this._stream(request, attempt, prompt, { followUp: continued, sources: attempt.sources });
+      this.threadIdMissing = !result.meta.backendUuid;
       this.rotationEngine.markUsed(attempt.account);
       this.capabilityFetcher.noteUsage(attempt.account, attempt.quotaBucket);
       await this.accountManager.saveMetas();
@@ -405,7 +477,7 @@ export class PerplexityTransport {
             ? request.collectionUuid
             : request.thread?.collectionUuid,
           lastBackendUuid: result.meta.backendUuid,
-          readWriteToken: result.meta.readWriteToken,
+          readWriteToken: result.meta.readWriteToken || continued?.readWriteToken,
           contextUuid: result.meta.contextUuid,
         }
         : undefined;
@@ -428,28 +500,126 @@ export class PerplexityTransport {
         thread,
         usedFollowUp: attempt.useFollowUp,
         promptChars: prompt.length,
+        ...(opened ? { setupChars: opened.chars, setupMessages: opened.messages } : {}),
         route: routeSummary,
       };
     } catch (rawError) {
-      if (rawError instanceof TransportError && rawError.kind === 'fallback_blocked') {
-        await this.accountManager.saveMetas();
-        throw rawError;
-      }
-      if (request.signal.aborted) {
-        throw new TransportError('Request cancelled.', 'aborted');
-      }
-      const error = rawError instanceof Error ? rawError : new Error(String(rawError));
-      const next = await this._nextAttempt(request, attempt, error, requestedComputeLabel, requestedModelLabel);
-      if (!next) {
-        await this.accountManager.saveMetas();
-        throw new TransportError(error.message, 'failed');
-      }
-      request.onText?.('', '');
-      return this._run(request, next, tried, requestedComputeLabel, requestedModelLabel);
+      return this._recover(request, attempt, rawError, tried, requestedComputeLabel, requestedModelLabel);
     }
   }
 
-  private _stream(request: CompletionRequest, attempt: Attempt, prompt: string): Promise<{ text: string; meta: StreamResponseMeta; citations: string[] }> {
+  /** Runs the fallback chain after a failed message, or rethrows when nothing is left to try. */
+  private async _recover(
+    request: CompletionRequest,
+    attempt: Attempt,
+    rawError: unknown,
+    tried: Set<string>,
+    requestedComputeLabel: string,
+    requestedModelLabel: string
+  ): Promise<CompletionResult> {
+    if (rawError instanceof TransportError && rawError.kind === 'fallback_blocked') {
+      await this.accountManager.saveMetas();
+      throw rawError;
+    }
+    if (request.signal.aborted) {
+      throw new TransportError('Request cancelled.', 'aborted');
+    }
+    const error = rawError instanceof Error ? rawError : new Error(String(rawError));
+    const next = await this._nextAttempt(request, attempt, error, requestedComputeLabel, requestedModelLabel);
+    if (!next) {
+      await this.accountManager.saveMetas();
+      throw new TransportError(error.message, 'failed');
+    }
+    request.onText?.('', '');
+    return this._run(request, next, tried, requestedComputeLabel, requestedModelLabel);
+  }
+
+  /** Waits for a free slot under the per-account request limit and takes it. */
+  private async _takeSlot(request: CompletionRequest, attempt: Attempt): Promise<void> {
+    const slotWaitMs = this.rotationEngine.getMsUntilAccountSlot(attempt.account.id);
+    if (slotWaitMs > 0) {
+      const rpmCap = this.rotationEngine.getMaxRequestsPerMinute();
+      request.onRetry?.({
+        reason: `Limit of ${rpmCap} req/min for ${attempt.account.alias}, pausing ${Math.ceil(slotWaitMs / 1000)} s`,
+        rule: 'rateLimit.rpm',
+      });
+      await this.sleepFn(slotWaitMs, request.signal);
+    }
+    this.rotationEngine.recordRequest(attempt.account.id);
+  }
+
+  /**
+   * 4.6.0: opens a thread with the setup messages (harness, project rules, project map). The replies
+   * are not shown and may even be empty; all that matters is that the thread now holds the text.
+   */
+  private async _openThread(request: CompletionRequest, attempt: Attempt, messages: string[]): Promise<OpenedThread> {
+    const total = messages.reduce((sum, message) => sum + message.length, 0);
+    request.onInfo?.(`Starting the thread with ${messages.length} setup message${messages.length === 1 ? '' : 's'} (${total} chars): agent instructions and project files. The task follows in a message of its own.`);
+    let thread: FollowUpThread | undefined;
+    let chars = 0;
+    for (const message of messages) {
+      if (request.signal.aborted) {
+        throw new TransportError('Request cancelled.', 'aborted');
+      }
+      await this._takeSlot(request, attempt);
+      const reply = await this._stream(request, attempt, message, { followUp: thread, sources: this._sources(false), setup: true });
+      this.rotationEngine.markUsed(attempt.account);
+      this.capabilityFetcher.noteUsage(attempt.account, attempt.quotaBucket);
+      if (!reply.meta.backendUuid) {
+        throw new Error('Perplexity did not return a thread for the setup message.');
+      }
+      thread = {
+        lastBackendUuid: reply.meta.backendUuid,
+        readWriteToken: reply.meta.readWriteToken || thread?.readWriteToken,
+        contextUuid: reply.meta.contextUuid || thread?.contextUuid,
+      };
+      chars += message.length + reply.text.length;
+    }
+    return { ...thread!, accountId: attempt.account.id, chars, messages: messages.length };
+  }
+
+  /**
+   * 4.6.0: a setup message failed. Account and connection problems take the usual fallback chain;
+   * anything else means Perplexity did not take the layers, and the task goes out in one
+   * self-contained message as before 4.6.
+   */
+  private async _afterSetupFailure(
+    request: CompletionRequest,
+    attempt: Attempt,
+    rawError: unknown,
+    tried: Set<string>,
+    requestedComputeLabel: string,
+    requestedModelLabel: string
+  ): Promise<CompletionResult> {
+    const error = rawError instanceof Error ? rawError : new Error(String(rawError));
+    const kind = classifyError(error);
+    // "Response timed out" is about this answer; the other network errors mean Perplexity is unreachable
+    // (already retried inside PerplexityWebClient), so one more message would only double the wait.
+    const unreachable = kind.isNetwork && !error.message.toLowerCase().includes('response timed out');
+    if (request.signal.aborted || kind.isExpired || kind.isRateLimit || kind.isQuota || unreachable) {
+      return this._recover(request, attempt, error, tried, requestedComputeLabel, requestedModelLabel);
+    }
+    if (kind.isAccessDenied && !this.emptySourcesRejected) {
+      // The setup never needs the web, but some accounts reject searches without sources.
+      this.emptySourcesRejected = true;
+      request.onRetry?.({
+        reason: 'Retrying with the web source enabled after a refusal without sources',
+        rule: 'transport.sources_web',
+      });
+      const sources: QuerySource[] = attempt.sources.length === 0 ? ['web'] : attempt.sources;
+      return this._run(request, { ...attempt, sources }, tried, requestedComputeLabel, requestedModelLabel);
+    }
+    request.onInfo?.('Perplexity did not take the setup messages. Sending the task with its context in one message (contextLayers: off switches the setup off).');
+    request.onRetry?.({ reason: `Setup messages failed (${error.message}), sending one self-contained message`, rule: 'transport.setup_skipped' });
+    return this._run(request, { ...attempt, skipSetup: true }, tried, requestedComputeLabel, requestedModelLabel);
+  }
+
+  private _stream(
+    request: CompletionRequest,
+    attempt: Attempt,
+    prompt: string,
+    target: { followUp?: FollowUpThread; sources: QuerySource[]; setup?: boolean }
+  ): Promise<{ text: string; meta: StreamResponseMeta; citations: string[] }> {
     return new Promise((resolve, reject) => {
       const client = this.clientFactory(attempt.account);
       let text = '';
@@ -457,12 +627,12 @@ export class PerplexityTransport {
       const citations = new Set<string>();
       const sameProjectAccount = !request.projectAccountId || request.projectAccountId === attempt.account.id;
       const options: QueryRequestOptions = {
-        sources: attempt.sources,
+        sources: target.sources,
         searchMode: attempt.searchMode,
         requestMode: attempt.requestMode,
-        followUp: attempt.useFollowUp && request.thread ? request.thread : undefined,
+        followUp: target.followUp,
         collectionUuid: sameProjectAccount ? (request.collectionUuid || request.thread?.collectionUuid) : undefined,
-        attachments: sameProjectAccount && request.attachments && request.attachments.length > 0 ? request.attachments : undefined,
+        attachments: !target.setup && sameProjectAccount && request.attachments && request.attachments.length > 0 ? request.attachments : undefined,
       };
 
       const controller = client.streamQuery(prompt, attempt.modelId, {
@@ -471,7 +641,9 @@ export class PerplexityTransport {
             return;
           }
           text += delta;
-          request.onText?.(text, delta);
+          if (!target.setup) {
+            request.onText?.(text, delta);
+          }
         },
         onCitations: (list) => list.forEach((url) => citations.add(url)),
         onDone: (fullContent, meta) => {
@@ -483,6 +655,10 @@ export class PerplexityTransport {
           const finalText = fullContent && fullContent.trim().length > 0
             ? (text.startsWith(fullContent) ? text : fullContent)
             : text;
+          if (target.setup) {
+            resolve({ text: finalText, meta, citations: [] });
+            return;
+          }
           if (!finalText.trim()) {
             reject(new Error('Perplexity returned an empty answer.'));
             return;
@@ -522,16 +698,7 @@ export class PerplexityTransport {
     requestedComputeLabel: string,
     requestedModelLabel: string
   ): Promise<Attempt | undefined> {
-    const lowered = error.message.toLowerCase();
-    const flags = error as Error & { isAccessDenied?: boolean; isQuota?: boolean; isRateLimit?: boolean; isSession?: boolean; isCloudflare?: boolean };
-    const isExpired = Boolean(flags.isSession) || ['session expired', 're-login', 'sign in again', 'authentication'].some((n) => lowered.includes(n));
-    const isRateLimit = Boolean(flags.isRateLimit) || lowered.includes('rate limited') || lowered.includes('429');
-    const isQuota = Boolean(flags.isQuota) || lowered.includes('quota');
-    const isAccessDenied = Boolean(flags.isAccessDenied)
-      || ['rejected by perplexity', 'not available for the current account', 'access denied', 'forbidden', '400'].some((n) => lowered.includes(n));
-    const isEmpty = lowered.includes('empty answer');
-    const isTruncated = lowered.includes('incomplete tool call') || lowered.includes('was cut off') || lowered.includes('disconnected prematurely');
-    const isNetwork = isNetworkErrorMessage(lowered);
+    const { isExpired, isRateLimit, isQuota, isAccessDenied, isEmpty, isTruncated, isNetwork } = classifyError(error);
 
     // 1. A broken follow-up thread: resend the self-contained prompt as a new thread.
     if (attempt.useFollowUp) {
@@ -563,6 +730,14 @@ export class PerplexityTransport {
       };
     }
 
+    // 4.6.0: the task message continues the thread opened by the setup. When Perplexity takes the setup
+    // but not the continuation, the layers are the problem: send one self-contained message.
+    if (attempt.opened && !attempt.skipSetup && !isExpired && !isRateLimit && !isQuota && !isNetwork) {
+      request.onInfo?.('The thread could not be continued after the setup. Sending the task with its context in one message.');
+      request.onRetry?.({ reason: `Task message failed after the setup (${error.message}), sending one self-contained message`, rule: 'transport.setup_skipped' });
+      return { ...attempt, opened: undefined, skipSetup: true };
+    }
+
     // 3. Some accounts reject searches without sources; retry with web search enabled.
     if (attempt.sources.length === 0 && isAccessDenied) {
       this.emptySourcesRejected = true;
@@ -575,13 +750,15 @@ export class PerplexityTransport {
 
     if (isExpired) {
       this.rotationEngine.markExpired(attempt.account);
-      if (await this._tryAutoRefresh(attempt.account)) {
+      if (!attempt.refreshed && await this._tryAutoRefresh(attempt.account)) {
         request.onInfo?.(`Session refreshed for ${attempt.account.alias}. Retrying.`);
         request.onRetry?.({
           reason: `Session for ${attempt.account.alias} refreshed, retrying request`,
           rule: 'transport.session_refresh',
         });
-        return attempt;
+        // Before 4.6.0 the same attempt was returned, the duplicate check in _run took it for a loop
+        // and the request failed although the session had just been refreshed.
+        return { ...attempt, refreshed: true };
       }
     } else if (isRateLimit) {
       this.rotationEngine.markFailed(attempt.account, true);

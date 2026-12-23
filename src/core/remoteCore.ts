@@ -8,7 +8,7 @@ import * as path from 'path';
 import type { Duplex } from 'stream';
 import { CompletionProvider } from '../agent/task';
 import { AgentHost, CommandResult, resolveWorkspacePath } from '../agent/tools';
-import { CompletionRequest, CompletionResult } from '../agent/transport';
+import { CompletionRequest, CompletionResult, ThreadSetup } from '../agent/transport';
 import { getModelLabel } from '../api/modelCatalog';
 import { LspManager, LspQueryRequest } from './lsp';
 import { NodeAgentHost } from './nodeHost';
@@ -580,10 +580,13 @@ export async function startRemoteCoreServer(options: RemoteCoreServerOptions): P
           // Reverse-proxy CompletionProvider: delegates every LLM turn back to the IDE client
           // so Perplexity cookies never exist on the remote daemon!
           const remoteProxyProvider: CompletionProvider = {
+            // 4.6.0: an IDE older than 4.6 does not say so and would drop the setup messages.
+            supportsSetup: params?.threadSetup === true,
             complete: async (req: CompletionRequest): Promise<CompletionResult> => {
               const res = await peer.call<CompletionResult>('llm/complete', {
                 runId,
                 fullPrompt: req.fullPrompt,
+                setup: req.setup,
                 followUpPrompt: req.followUpPrompt,
                 thread: req.thread,
                 baseModelId: req.baseModelId,
@@ -627,6 +630,7 @@ export async function startRemoteCoreServer(options: RemoteCoreServerOptions): P
               messageCharLimit: 40000,
               threadContextChars: 200000,
               threadMaxMessages: 100,
+              contextLayers: 'auto',
               language: 'auto',
               customInstructions: '',
               modeInstructions: {},
@@ -908,6 +912,14 @@ export interface RemoteCoreClientOptions {
   ) => Promise<{ response: 'yes' | 'no' | 'message'; text?: string }>;
 }
 
+/** 4.6.0: setup messages of a new thread as they arrive from the daemon. */
+function parseThreadSetup(raw: any): ThreadSetup | undefined {
+  if (!Array.isArray(raw?.messages) || typeof raw.workPrompt !== 'string' || !raw.messages.every((item: unknown) => typeof item === 'string')) {
+    return undefined;
+  }
+  return { messages: raw.messages, workPrompt: raw.workPrompt };
+}
+
 export class RemoteCoreClient {
   private peer?: BidirectionalRpcPeer;
   private remoteCwd = '';
@@ -942,6 +954,7 @@ export class RemoteCoreClient {
         const ac = new AbortController();
         const result = await this.options.localCompletionProvider.complete({
           fullPrompt: String(params?.fullPrompt || ''),
+          setup: parseThreadSetup(params?.setup),
           followUpPrompt: typeof params?.followUpPrompt === 'string' ? params.followUpPrompt : undefined,
           thread: params?.thread,
           baseModelId: String(params?.baseModelId || 'turbo'),
@@ -961,6 +974,8 @@ export class RemoteCoreClient {
           thread: result.thread,
           usedFollowUp: result.usedFollowUp,
           promptChars: result.promptChars,
+          setupChars: result.setupChars,
+          setupMessages: result.setupMessages,
           route: result.route,
         } satisfies CompletionResult;
       }
@@ -1186,7 +1201,8 @@ export class RemoteCoreClient {
     params.signal?.addEventListener('abort', onAbort, { once: true });
     try {
       const { signal: _sig, ...wireParams } = params;
-      return await peer.call<RunResult>('session/run', { runId, ...wireParams });
+      const threadSetup = Boolean(this.options.localCompletionProvider?.supportsSetup);
+      return await peer.call<RunResult>('session/run', { runId, threadSetup, ...wireParams });
     } finally {
       params.signal?.removeEventListener('abort', onAbort);
     }

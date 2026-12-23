@@ -35,6 +35,7 @@ import {
 } from './projectSync';
 import { CoreBridge } from './coreBridge';
 import { compactMessages } from '../core/compaction';
+import { compactLimits, normalizeContextLayers } from '../core/messageBudget';
 import { buildDiagnosticBundle, serializeDiagnosticBundle } from '../core/diagnostics';
 import { loadSettings } from '../core/settings';
 import {
@@ -856,6 +857,8 @@ export class AgentController implements vscode.Disposable {
       maxPromptChars: clamp(config.get<number>('maxPromptChars', 38500), 8000, 400000),
       messageCharLimit: clamp(config.get<number>('messageCharLimit', 40000), 8000, 400000),
       toolResultMaxChars: clamp(config.get<number>('toolResultMaxChars', 8000), 2000, 100000),
+      contextLayers: normalizeContextLayers(config.get<string>('contextLayers', 'auto')),
+      threadToolResultMaxChars: clamp(config.get<number>('threadToolResultMaxChars', 16000), 2000, 100000),
       rulesInlineMaxChars: clamp(config.get<number>('rulesInlineMaxChars', 6000), 1000, 60000),
       threadContextChars: clamp(config.get<number>('threadContextChars', 200000), 40000, 2000000),
       threadMaxMessages: clamp(config.get<number>('threadMaxMessages', 100), 2, 1000),
@@ -1113,10 +1116,7 @@ export class AgentController implements vscode.Disposable {
     if (!task) {
       return undefined;
     }
-    if (task.isBusy && task.status.askKind === 'completion_result' && task.status.askId) {
-      task.respond(task.status.askId, { response: 'yes' });
-    }
-    if (task.isBusy && task.status.askKind !== 'completion_result') {
+    if (!(await task.settle())) {
       throw new Error('The task is running; compact it when it is idle.');
     }
     const compactSelection = resolveActionModelSelection({
@@ -1124,8 +1124,15 @@ export class AgentController implements vscode.Disposable {
       routing: this.getSettings().modelRouting,
       role: 'compact',
     }).selection;
-    const compacted = await compactMessages({ provider: this.transport, selection: compactSelection, messages: task.apiMessages, focus });
-    task.replaceHistory(compacted.messages);
+    const summarized = task.apiMessages.length;
+    const compacted = await compactMessages({
+      provider: this.transport,
+      selection: compactSelection,
+      messages: task.apiMessages,
+      focus,
+      ...compactLimits(this.getSettings()),
+    });
+    task.replaceHistory(compacted.messages, summarized);
     this.core.onEvent(task, { type: 'compacted', before: compacted.before, after: compacted.after });
     task.say({ type: 'info', text: `Context compacted: ${compacted.before} → ${compacted.after} messages.` });
     this.store.save(task.toJSON());
@@ -1791,10 +1798,7 @@ export class AgentController implements vscode.Disposable {
         break;
       case 'restoreCheckpoint': {
         const task = this.currentTask;
-        if (task && task.isBusy && task.status.askKind === 'completion_result' && task.status.askId) {
-          task.respond(task.status.askId, { response: 'yes' });
-        }
-        if (!task || (task.isBusy && task.status.askKind !== 'completion_result')) {
+        if (!task || !(await task.settle())) {
           void vscode.window.showWarningMessage('PerplexiCode: stop the task before restoring a checkpoint.');
           break;
         }

@@ -2,6 +2,46 @@
 
 All notable changes to PerplexiCode Kilo. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [4.6.0] - 2026-12-23
+
+Agent instructions and project files travel apart from the task: they open the thread in messages of their own.
+
+### Fixed
+- **Service files took the room for code.** The harness (about 15 000 characters), project rules, project map, task and conversation shared one 40 000-character message. An `AGENTS.md` of 14 000 characters did not fit, so the agent got its beginning, read the rest with extra requests and had little room left for code. A new Search thread now starts with 1 to 3 setup messages (harness, MCP list, instructions, project rules in full, project map; the model answers `READY`), then the task gets a message of its own. Follow-ups carry only the latest message, as since 4.5.2.
+- **The task was cut to about 200 characters by compaction.** Auto-compaction and a new thread kept one line of it. The task (up to 16 000 characters) and later user messages (up to 1 500 each) are now carried word for word next to the summary, also through several compactions in a row.
+- **Steps vanished without a trace.** Steps that did not fit into a replacement thread were dropped. They are now summarized, and in a self-contained prompt a short tool result no longer shortens the task.
+- **Long lines were dropped whole.** A paragraph pasted as one line, or minified code, was left out together with everything after it. It is now cut inside the line.
+- **Mode switch repeated the whole system prompt.** The next follow-up carried it next to the latest result. Now it carries what the thread has not seen: role, new tool docs, changed limits, rules of the new mode, and what no longer applies. A switch made while a request was running was lost; it now reaches the model with the next message.
+- **`/compact` sent a long transcript as one message.** Up to 100 000 characters went out at once, so the end and the instruction to summarize were past the limit. The transcript now goes out in parts.
+- **`/compact` refused a finished task the first time.** While the result waited for feedback, the command answered "The task is running" and worked on the second try. Restoring a checkpoint had the same problem.
+- **A message typed while `/compact` was writing the summary was lost.** It went away with the old transcript. It now follows the summary.
+- **Files read in one step got small pages of one size.** Each large file had 7 700 characters, also when the message had room left. The follow-up is now shared by need: small files take what they need, the large ones split the rest. Three files of 300 lines read together with two short ones: 270 lines of each instead of 180.
+- **A request failed after a successful session refresh.** The retry was taken for a loop.
+- **Long text without spaces froze the prompt.** One of the secret patterns was quadratic: 200 000 characters of hex took 8 seconds on every request.
+- **Copies of rules pushed out saved tool outputs.** Rules from outside the workspace were written to `.perplexicode/context/` again on every request. The same text now keeps its file.
+
+### Added
+- **`perplexicodeKilo.agent.contextLayers`** (`auto`, `always`, `off`; CLI `PCODE_CONTEXT_LAYERS`). `auto` uses the setup only when one message is too small for the service files and the task, so a small project spends no extra request. Every setup message is one more request per new thread. When Perplexity does not take the setup, the same step goes out as one self-contained message.
+- **`perplexicodeKilo.agent.threadToolResultMaxChars`** (default 16 000, 2 000 – 100 000; CLI `PCODE_THREAD_TOOL_RESULT_MAX_CHARS`). Size of one tool result and one `read_file` page inside a live thread. Self-contained prompts keep `toolResultMaxChars`.
+- **Context Inspector** marks the items that go into the setup and shows how full the task message is. The request line in the chat and the journal event `request_end` carry `setupChars` and `setupMessages`.
+- **`npm run bench:layers`.** Measures what each message holds and how many requests a scripted task takes, with the real agent loop and transport and no network.
+- Diagram `docs/visuals/context-layers.png`.
+
+### Measured
+`AGENTS.md` of 13 859 characters, 96 files, project map on, the agent reads 6 files of 300 lines.
+
+| | 4.5.2 | 4.6.0 |
+| --- | --- | --- |
+| Message with the task | 24 213 | 3 422, after a setup message of 32 384 |
+| Free for code in that message | 15 787 | 36 578 |
+| Code in one request | 150 lines | 300 lines |
+| Requests | 15, two of them for `AGENTS.md` | 8, one of them the setup |
+| Requests when the thread is dropped halfway | 17 | 9, two of them the setup |
+
+### Compatibility
+- `contextLayers: off` restores one message for everything. The setup is not used with `contextStrategy: full`, context exclusions, Computer, Deep Research, Labs and OpenAI-compatible providers.
+- `pcode serve` 4.6 sends the setup only to an IDE that announces support for it; an older IDE keeps getting one prompt.
+
 ## [4.5.2] - 2026-12-21
 
 Hotfix: one task uses one Perplexity thread for up to 100 messages or 200 000 characters.

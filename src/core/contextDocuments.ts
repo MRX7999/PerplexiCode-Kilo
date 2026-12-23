@@ -61,8 +61,15 @@ export function writeContextDocument(cwd: string, kind: string, text: string, ex
     const dir = ensureDocsDir(cwd);
     const hash = crypto.createHash('sha256').update(text).digest('hex').slice(0, 8);
     const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+$/, '').replace('T', '-');
-    const file = path.join(dir, `${stamp}-${slug(kind)}-${hash}.${ext}`);
-    if (!fs.existsSync(file)) {
+    const suffix = `-${slug(kind)}-${hash}.${ext}`;
+    // 4.6.0: the same text keeps its document. Rules outside the workspace used to be written again on
+    // every request, and after 60 requests the copies had pushed out every saved tool output.
+    const known = fs.readdirSync(dir).find((name) => name.endsWith(suffix) && fs.readFileSync(path.join(dir, name), 'utf8') === text);
+    const file = path.join(dir, known || `${stamp}${suffix}`);
+    if (known) {
+      const now = new Date();
+      fs.utimesSync(file, now, now);
+    } else {
       fs.writeFileSync(file, text, 'utf8');
     }
     pruneDocs(dir);

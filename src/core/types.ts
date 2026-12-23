@@ -77,7 +77,7 @@ export type CoreEvent =
   | { type: 'session_start'; mode: string; cwd: string; resumed: boolean }
   | { type: 'user'; text: string }
   | { type: 'request_start'; model: string }
-  | { type: 'request_end'; model: string; account?: string; promptChars: number; durationMs: number; followUp: boolean; ok: boolean; error?: string; routeLine?: string }
+  | { type: 'request_end'; model: string; account?: string; promptChars: number; setupChars?: number; setupMessages?: number; durationMs: number; followUp: boolean; ok: boolean; error?: string; routeLine?: string }
   | { type: 'assistant'; text: string; tools: string[] }
   | { type: 'tool_start'; tool: string; params: Record<string, string> }
   | { type: 'tool_end'; tool: string; ok: boolean; summary: string }

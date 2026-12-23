@@ -1,5 +1,8 @@
 import type { CompletionProvider } from '../agent/task';
+import type { ThreadSetup } from '../agent/transport';
 import type { ApiMessage, ModelSelection, TodoItem } from '../agent/types';
+import { buildTranscriptSetup } from './contextLayers';
+import { DEFAULT_MAX_PROMPT_CHARS, DEFAULT_THREAD_TOOL_RESULT_MAX_CHARS, truncateHead } from './messageBudget';
 
 /**
  * Conversation compaction (`/compact` and threshold-based structured auto-compaction).
@@ -31,6 +34,10 @@ export interface CompactOptions {
   signal?: AbortSignal;
   maxTranscriptChars?: number;
   todos?: readonly TodoItem[];
+  /** 4.6.0: size of one message for providers that send Perplexity chat messages (`supportsSetup`). */
+  messageMax?: number;
+  /** 4.6.0: false sends a transcript longer than one message shortened instead of in parts. */
+  layers?: boolean;
 }
 
 export interface CompactionResult {
@@ -96,6 +103,102 @@ export function checkAutoCompactThreshold(params: {
   };
 }
 
+/** 4.6.0: what the user asked for. Compaction keeps it word for word instead of a one-line digest. */
+export interface UserRequests {
+  task: string;
+  /** Later messages, answers and feedback on a result, oldest first. */
+  later: string[];
+}
+
+/** The most a stored user message has by default; anything longer is in a context document as well. */
+const TASK_MAX_CHARS = DEFAULT_THREAD_TOOL_RESULT_MAX_CHARS;
+const REQUEST_MAX_CHARS = 1_500;
+const REQUESTS_MAX_CHARS = 6_000;
+const CARRIED_BLOCKS = /<(original_task|user_request)>\r?\n([\s\S]*?)\r?\n<\/\1>(?:\r?\n)?/g;
+/**
+ * Only the start of a message counts: the agent writes these markers itself, while the same tags
+ * further inside may come from a file or a web page and must not turn into a user request.
+ */
+const USER_TURN = /^(?:<user_message>|\[ask_followup_question\] Result:\n<answer>|\[attempt_completion\] Result:\nThe user has provided feedback on the results\.[^\n]*\n<feedback>)\n([\s\S]*?)\n<\/(?:user_message|answer|feedback)>/;
+
+export function collectUserRequests(messages: readonly ApiMessage[]): UserRequests {
+  const requests: UserRequests = { task: '', later: [] };
+  const add = (raw: string) => {
+    const text = raw.trim();
+    if (!text) {
+      return;
+    }
+    // Said twice, it counts where it was said last: "use tabs", "use spaces", "use tabs" ends with tabs.
+    const earlier = requests.later.indexOf(text);
+    if (earlier >= 0) {
+      requests.later.splice(earlier, 1);
+    }
+    requests.later.push(text);
+  };
+  messages.forEach((message, index) => {
+    if (message.role !== 'user') {
+      return;
+    }
+    const content = message.content || '';
+    if (content.startsWith('<compacted_context')) {
+      for (const [, tag, text] of content.matchAll(CARRIED_BLOCKS)) {
+        if (tag === 'original_task') {
+          requests.task = requests.task || text.trim();
+        } else {
+          add(text);
+        }
+      }
+      return;
+    }
+    if (index === 0) {
+      requests.task = (/<task>\s*([\s\S]*?)\s*<\/task>/.exec(content)?.[1] ?? content).trim();
+      return;
+    }
+    const turn = USER_TURN.exec(content);
+    if (turn) {
+      add(turn[1]);
+    }
+  });
+  return requests;
+}
+
+function clipRequest(text: string, maxChars: number): string {
+  const doc = /\.perplexicode\/context\/[\w./-]*\w/.exec(text)?.[0];
+  return truncateHead(text, maxChars, () => `[... the rest of this message was left out of the summary${doc ? `; full text: ${doc}` : ''} ...]`);
+}
+
+/** The user's text must not open or close the blocks it is stored in. */
+function neutralizeBlocks(text: string): string {
+  return text.replace(/<(?=\/?(?:original_task|user_request|compacted_context)\b)/gi, '&lt;');
+}
+
+export function renderUserRequests(requests: UserRequests, maxChars: number): string {
+  const later = requests.later.map((request) => `<user_request>\n${clipRequest(neutralizeBlocks(request), REQUEST_MAX_CHARS)}\n</user_request>`);
+  const blocks: string[] = [];
+  if (requests.task) {
+    // Later requests take what they need, the task gets the rest and never less than two thirds.
+    const laterChars = later.length > 0 ? Math.min(REQUESTS_MAX_CHARS, later.reduce((sum, block) => sum + block.length + 1, 0)) + 80 : 0;
+    const share = Math.floor(maxChars * (later.length > 0 ? 0.65 : 1));
+    const room = Math.min(TASK_MAX_CHARS, Math.max(share, maxChars - laterChars) - 40);
+    blocks.push(`<original_task>\n${clipRequest(neutralizeBlocks(requests.task), Math.max(400, room))}\n</original_task>`);
+  }
+  let room = Math.min(REQUESTS_MAX_CHARS, maxChars - (blocks[0]?.length || 0) - 80);
+  const kept: string[] = [];
+  // The newest requests matter most.
+  for (const block of [...later].reverse()) {
+    if (block.length + 1 > room) {
+      break;
+    }
+    kept.unshift(block);
+    room -= block.length + 1;
+  }
+  const missing = later.length - kept.length;
+  if (missing > 0) {
+    blocks.push(`[${missing} earlier user request(s) left out for lack of room]`);
+  }
+  return [...blocks, ...kept].join('\n');
+}
+
 function clipLine(text: string, maxLen = 180): string {
   const oneLine = text.replace(/\s+/g, ' ').trim();
   if (oneLine.length <= maxLen) {
@@ -139,7 +242,8 @@ function extractStructuredSections(
 
   for (let idx = 0; idx < headMessages.length; idx += 1) {
     const msg = headMessages[idx];
-    const content = msg.content || '';
+    // The user's own words are carried by renderUserRequests; headings inside them are not sections.
+    const content = (msg.content || '').includes('<compacted_context') ? msg.content.replace(CARRIED_BLOCKS, '') : msg.content || '';
 
     // Carry forward facts from any earlier compacted_context block
     if (content.includes('<compacted_context')) {
@@ -172,12 +276,6 @@ function extractStructuredSections(
         }
       }
       continue;
-    }
-
-    if (idx === 0 && msg.role === 'user') {
-      const taskMatch = /<task>\s*([\s\S]*?)\s*<\/task>/.exec(content);
-      const rawGoal = taskMatch ? taskMatch[1] : content;
-      addConstraint(`Original task: ${clipLine(rawGoal, 220)}`);
     }
 
     if (msg.role === 'assistant') {
@@ -296,19 +394,25 @@ export function formatStructuredCompactionSummary(sections: StructuredCompaction
   return `${raw.slice(0, Math.max(200, maxChars - 32)).trimEnd()}\n... [summary truncated]`;
 }
 
+const ACKNOWLEDGEMENT = 'Understood. Continuing the work from the structured context summary.';
+
 /**
  * F13: Deterministic structured auto-compaction triggered when prompt approaches `maxPromptChars`.
  * - System prompt is external and NEVER modified.
  * - The last `keepSteps` steps (each step = 1 assistant turn + 1 user/tool turn, i.e. `2 * keepSteps`
  *   messages when available) are preserved verbatim without touching a single character.
- * - Older turns are replaced by a structured summary with 4 sections:
- *   Modified files, Verified hypotheses, Constraints, Todo status.
+ * - Older turns are replaced by the user's task and requests (4.6.0) and a structured summary with
+ *   4 sections: Modified files, Verified hypotheses, Constraints, Todo status.
  */
 export function structuredAutoCompact(params: {
   messages: ApiMessage[];
   todos?: readonly TodoItem[];
   keepSteps?: number;
   maxSummaryChars?: number;
+  /** 4.6.0: room for the whole replacement (task, requests, summary). Unlimited parts by default. */
+  maxEnvelopeChars?: number;
+  /** 4.6.0: room for the whole transcript; what the kept steps leave free is added to the replacement. */
+  maxTotalChars?: number;
 }): StructuredCompactionResult {
   const { messages, todos } = params;
   const keepSteps = Math.max(1, Math.floor(params.keepSteps ?? 4));
@@ -339,18 +443,26 @@ export function structuredAutoCompact(params: {
   const untouchedTail = messages.slice(tailStart);
 
   const sections = extractStructuredSections(head, todos);
-  const summary = formatStructuredCompactionSummary(sections, params.maxSummaryChars ?? 6000);
+  const maxSummary = params.maxSummaryChars ?? 6000;
+  const acknowledged = untouchedTail[0]?.role === 'user';
+  const freeChars = (params.maxTotalChars ?? 0) - estimateMessagesChars(untouchedTail) - 32 - (acknowledged ? ACKNOWLEDGEMENT.length + 32 : 0);
+  const room = Math.max(1_500, Math.max(params.maxEnvelopeChars ?? TASK_MAX_CHARS + REQUESTS_MAX_CHARS + maxSummary + 300, freeChars) - 140);
+  // The user's words get everything the summary does not need.
+  const wanted = formatStructuredCompactionSummary(sections, maxSummary).length;
+  const requests = renderUserRequests(collectUserRequests(head), Math.max(Math.floor(room * 0.6), room - wanted));
+  const summary = formatStructuredCompactionSummary(sections, Math.min(maxSummary, Math.max(600, room - requests.length)));
   const compactedEnvelope = [
     `<compacted_context mode="auto" compacted_messages="${head.length}" kept_steps="${keepSteps}">`,
+    ...(requests ? [requests] : []),
     summary,
     '</compacted_context>',
   ].join('\n');
 
   const now = Date.now();
-  const prefix: ApiMessage[] = untouchedTail[0]?.role === 'user'
+  const prefix: ApiMessage[] = acknowledged
     ? [
       { role: 'user', content: compactedEnvelope, ts: now },
-      { role: 'assistant', content: 'Understood. Continuing the work from the structured context summary.', ts: now },
+      { role: 'assistant', content: ACKNOWLEDGEMENT, ts: now },
     ]
     : [{ role: 'user', content: compactedEnvelope, ts: now }];
 
@@ -367,6 +479,15 @@ export function structuredAutoCompact(params: {
     keptMessages: untouchedTail.length,
     keptSteps: keepSteps,
   };
+}
+
+/** Keeps the beginning (the task) and the end (the current state) of a transcript. */
+function shortenTranscript(transcript: string, limit: number): string {
+  if (transcript.length <= limit) {
+    return transcript;
+  }
+  const room = Math.max(1_000, limit - 60);
+  return `${transcript.slice(0, Math.floor(room * 0.3))}\n\n[... ${transcript.length - room} characters omitted ...]\n\n${transcript.slice(-Math.floor(room * 0.7))}`;
 }
 
 export async function compactMessages(options: CompactOptions): Promise<{
@@ -390,14 +511,24 @@ export async function compactMessages(options: CompactOptions): Promise<{
   let transcript = head
     .map((message) => `[${message.role === 'user' ? 'USER' : 'ASSISTANT'}]\n${message.content}`)
     .join('\n\n');
-  if (transcript.length > limit) {
-    transcript = `${transcript.slice(0, Math.floor(limit * 0.3))}\n\n[... ${transcript.length - limit} characters omitted ...]\n\n${transcript.slice(-Math.floor(limit * 0.7))}`;
-  }
-  const prompt = `${COMPACT_INSTRUCTIONS}${options.focus ? `\nFocus especially on: ${options.focus}` : ''}\n\n====\n\nTRANSCRIPT\n\n${transcript}\n\n====\n\nWrite the summary now.`;
+  transcript = shortenTranscript(transcript, limit);
+  const instructions = `${COMPACT_INSTRUCTIONS}${options.focus ? `\nFocus especially on: ${options.focus}` : ''}`;
+  const prompt = (body: string) => `${instructions}\n\n====\n\nTRANSCRIPT\n\n${body}\n\n====\n\nWrite the summary now.`;
+  // 4.6.0: a Perplexity message holds ~40 000 chars, so a long transcript lost its end — and the
+  // instruction to summarize it. It now goes out in parts; one shortened message is the fallback.
+  const messageMax = options.provider.supportsSetup ? Math.max(6_000, options.messageMax ?? DEFAULT_MAX_PROMPT_CHARS) : Number.POSITIVE_INFINITY;
+  const tooLong = prompt(transcript).length > messageMax;
+  const setup: ThreadSetup | undefined = tooLong && options.layers !== false
+    ? {
+        messages: buildTranscriptSetup(transcript, messageMax),
+        workPrompt: `${instructions}\n\nThe transcript is in the messages above. Write the summary now.`,
+      }
+    : undefined;
   const controller = new AbortController();
   options.signal?.addEventListener('abort', () => controller.abort(), { once: true });
   const result = await options.provider.complete({
-    fullPrompt: prompt,
+    fullPrompt: tooLong ? prompt(shortenTranscript(transcript, messageMax - prompt('').length)) : prompt(transcript),
+    setup,
     baseModelId: options.selection.baseModelId,
     thinking: false,
     webSearch: false,
@@ -408,8 +539,9 @@ export async function compactMessages(options: CompactOptions): Promise<{
     throw new Error('The model returned an empty summary; the transcript was not changed.');
   }
   const now = Date.now();
+  const requests = renderUserRequests(collectUserRequests(head), TASK_MAX_CHARS + 2_000);
   const messages: ApiMessage[] = [
-    { role: 'user', content: `<compacted_context>\nThe earlier part of this session was compacted. Summary:\n\n${summary}\n</compacted_context>`, ts: now },
+    { role: 'user', content: `<compacted_context>\n${requests ? `${requests}\n` : ''}The earlier part of this session was compacted. Summary:\n\n${summary}\n</compacted_context>`, ts: now },
     { role: 'assistant', content: 'Understood. I will continue from this summary and re-read files before editing them.', ts: now },
     ...tail,
   ];

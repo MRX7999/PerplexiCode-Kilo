@@ -10,6 +10,7 @@ import { loadSubagents, SubagentDefinition } from './agents';
 import { compactMessages } from './compaction';
 import { CoreGate } from './gate';
 import { HookEngine, HookRunner } from './hooks';
+import { compactLimits } from './messageBudget';
 import { detectInterruptedWork, findSession, resumeNote, SessionJournal, sessionsDir } from './journal';
 import { ModelRoutingConfig, resolveActionModelSelection } from './modelRouting';
 import { NodeAgentHost } from './nodeHost';
@@ -445,8 +446,15 @@ export class CoreSession {
       routing: this.modelRouting,
       role: 'compact',
     }).selection;
-    const compacted = await compactMessages({ provider: this.options.provider, selection: compactSelection, messages: task.apiMessages, focus });
-    task.replaceHistory(compacted.messages);
+    const summarized = task.apiMessages.length;
+    const compacted = await compactMessages({
+      provider: this.options.provider,
+      selection: compactSelection,
+      messages: task.apiMessages,
+      focus,
+      ...compactLimits(this.options.agentSettings),
+    });
+    task.replaceHistory(compacted.messages, summarized);
     this.handleEvent(task, { type: 'compacted', before: compacted.before, after: compacted.after });
     return { before: compacted.before, after: compacted.after };
   }
