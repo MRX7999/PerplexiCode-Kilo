@@ -60,6 +60,7 @@ interface Sent {
   thread: number;
   sources: string[];
   attachments?: string[];
+  collection?: string;
   /** read_write_token of the thread, as sent with a follow-up. */
   token?: string;
 }
@@ -94,7 +95,7 @@ class FakePerplexity {
         this.threads[index].queries.length = entry + 1;
       }
     }
-    const message: Sent = { query, model, account: account.id, followUp: Boolean(followUp), thread: index, sources: [...(options?.sources || [])], attachments: options?.attachments, token: followUp?.readWriteToken };
+    const message: Sent = { query, model, account: account.id, followUp: Boolean(followUp), thread: index, sources: [...(options?.sources || [])], attachments: options?.attachments, collection: options?.collectionUuid, token: followUp?.readWriteToken };
     this.sent.push(message);
     const reply = index < 0 ? new Error('thread not found') : this.answer(message, this.sent.length - 1, this);
     const controller = new AbortController();
@@ -480,6 +481,7 @@ test('4.6.0 transport: setup messages open the thread in order, the task follows
   assert.deepEqual(server.misplaced, []);
   assert.deepEqual(server.sent.map((message) => message.sources), [[], [], ['web']], 'only the task may search the web');
   assert.deepEqual(server.sent.map((message) => message.attachments), [undefined, undefined, ['https://files/a.zip']], 'files travel with the task');
+  assert.deepEqual(server.sent.map((message) => message.collection), ['c1', 'c1', 'c1'], 'in Project mode the setup already opens the thread inside the Project');
   assert.equal(result.text, 'the answer');
   assert.ok(chunks.every((chunk) => !chunk.includes('READY')), 'READY is never shown');
   assert.equal(result.usedFollowUp, false);
